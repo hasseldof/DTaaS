@@ -1,11 +1,16 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { nonBlank } from './parsers.js';
 
 export const CONFIG_PATH_VARIABLE = 'EXECUTION_MANAGER_CONFIG_PATH';
 const CONFIG_FLAG = '--config';
 const CONFIG_SHORT_FLAG = '-c';
 const DEFAULT_CONFIG_FILE = 'execution-manager.yaml';
+
+function nonBlank(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
 
 function parseConfigFromArgs(argv: ReadonlyArray<string>): string | undefined {
   let configPath: string | undefined;

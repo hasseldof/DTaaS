@@ -45,6 +45,84 @@ export default [
       'import/no-unresolved': 'off',
       'import/extensions': 'off',
       'no-use-before-define': 'off',
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_' },
+      ],
+    },
+  },
+  {
+    files: ['src/dt-configuration/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            'node:*',
+            '../*',
+            '@nestjs/*',
+            'pg',
+            'pg-boss',
+            'dockerode',
+            'mqtt',
+            'jose',
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/executions/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            '../credentials/repositories/*',
+            '../credentials/stores/*',
+            '../credentials/credentials.service*',
+            '../provider-registry/repositories/*',
+            '../provider-registry/compute-providers.service*',
+            '../provider-adapters/docker/*',
+            '../provider-adapters/gitlab/*',
+            '../mqtt/mqtt-broker*',
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/credentials/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            '../executions/repositories/*',
+            '../executions/executions.service*',
+            '../provider-registry/repositories/*',
+            '../provider-registry/compute-providers.service*',
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/provider-registry/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            '../executions/repositories/*',
+            '../executions/executions.service*',
+            '../credentials/repositories/*',
+            '../credentials/stores/*',
+            '../credentials/credentials.service*',
+          ],
+        },
+      ],
     },
   },
 ];

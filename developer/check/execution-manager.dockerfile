@@ -10,8 +10,12 @@ RUN YARN_ENABLE_SCRIPTS=false yarn install \
 RUN yarn build
 
 FROM node:26.10.0-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git \
+  && rm -rf /var/lib/apt/lists/*
 WORKDIR /dtaas/execution-manager
 COPY --from=build --chown=node:node /dtaas/execution-manager/dist ./dist
+COPY --from=build --chown=node:node /dtaas/execution-manager/migrations ./migrations
 COPY --from=build --chown=node:node /dtaas/execution-manager/node_modules ./node_modules
 COPY --from=build --chown=node:node /dtaas/execution-manager/package.json ./package.json
 

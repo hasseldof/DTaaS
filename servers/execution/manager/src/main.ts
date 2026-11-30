@@ -1,22 +1,27 @@
-#!/usr/bin/env -S NODE_OPTIONS="--experimental-specifier-resolution=node" NODE_NO_WARNINGS=1 node
-
 import { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { pathToFileURL } from 'node:url';
 import AppModule from './app.module.js';
-import Config from './config/config.service.js';
+import yamlBodyMiddleware from './common/middleware/yaml-body.middleware.js';
 import resolveConfigPath, { CONFIG_PATH_VARIABLE } from './config/cli.js';
+import type { IConfig } from './config/config.interface.js';
+import ConfigService from './config/config.service.js';
 
 export function configureExecutionManagerApp(
   app: INestApplication,
-  config: Config,
+  config: IConfig,
 ): void {
-  const routePrefix = config.getRoutePrefix();
-  if (routePrefix !== '') app.setGlobalPrefix(routePrefix);
+  app.use(yamlBodyMiddleware);
+  const routePrefix = config.getServer().routePrefix;
+  if (routePrefix !== '') {
+    app.setGlobalPrefix(routePrefix, {
+      exclude: ['health/live', 'health/ready'],
+    });
+  }
 }
 
 export async function createExecutionManagerApp(
-  config: Config,
+  config: IConfig,
 ): Promise<INestApplication> {
   const app = await NestFactory.create(AppModule);
   configureExecutionManagerApp(app, config);
@@ -37,10 +42,11 @@ async function bootstrap(): Promise<void> {
     process.env[CONFIG_PATH_VARIABLE] = configPath;
   }
 
-  const startupConfig = new Config();
+  const startupConfig = new ConfigService();
   const app = await createExecutionManagerApp(startupConfig);
   app.enableShutdownHooks();
-  await app.listen(startupConfig.getPort(), startupConfig.getHostname());
+  const server = startupConfig.getServer();
+  await app.listen(server.port, server.hostname);
 }
 
 if (isEntrypoint()) {
