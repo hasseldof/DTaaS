@@ -60,7 +60,6 @@ export default [
         {
           patterns: [
             'node:*',
-            '../*',
             '@nestjs/*',
             'pg',
             'pg-boss',
@@ -68,6 +67,28 @@ export default [
             'mqtt',
             'jose',
           ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/dt-configuration/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: ['../*', 'node:*', '@nestjs/*', 'pg', 'pg-boss', 'dockerode', 'mqtt', 'jose'],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/dt-configuration/*/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: ['../../*', 'node:*', '@nestjs/*', 'pg', 'pg-boss', 'dockerode', 'mqtt', 'jose'],
         },
       ],
     },
