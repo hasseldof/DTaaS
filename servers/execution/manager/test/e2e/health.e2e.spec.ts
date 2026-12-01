@@ -42,6 +42,7 @@ describe('Health & Auth Guard (e2e)', () => {
     process.env.EXECUTION_MANAGER_AUTH_MODE = 'oidc';
     process.env.EXECUTION_MANAGER_AUTH_ISSUER_URL = 'https://auth.example.org';
     process.env.EXECUTION_MANAGER_AUTH_AUDIENCE = 'execution-manager';
+    process.env.EXECUTION_MANAGER_CREDENTIALS_STORE_KIND = 'memory';
     process.env.EXECUTION_MANAGER_MQTT_ENABLED = 'false';
     process.env.EXECUTION_MANAGER_ROUTE_PREFIX = 'execution-manager';
 
@@ -104,7 +105,12 @@ describe('Health & Auth Guard (e2e)', () => {
       .expect(200)
       .expect({
         status: 'ready',
-        checks: { executions: true, credentials: true, providers: true },
+        checks: {
+          executions: true,
+          credentials: true,
+          providers: true,
+          secretStore: true,
+        },
       });
 
     dbHealthy = false;

@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { Public } from '../common/decorators/public.decorator.js';
 import { AppError } from '../common/errors/app.error.js';
+import { type ISecretStore, SECRET_STORE } from '../credentials/index.js';
 import {
   DATABASE_HEALTH_CHECKER,
   type IDatabaseHealthChecker,
@@ -32,6 +33,9 @@ export default class HealthController {
     @Inject(DATABASE_HEALTH_CHECKER)
     private readonly dbHealth: IDatabaseHealthChecker,
     @Optional()
+    @Inject(SECRET_STORE)
+    private readonly secretStore?: ISecretStore,
+    @Optional()
     @Inject(READINESS_CHECKS)
     private readonly extraChecks: readonly IReadinessCheck[] = [],
   ) {}
@@ -48,6 +52,9 @@ export default class HealthController {
   @HttpCode(HttpStatus.OK)
   async ready(): Promise<ReadinessResponse> {
     const dbChecks = await this.dbHealth.checkAll();
+    const secretStoreHealthy = this.secretStore
+      ? await this.secretStore.healthCheck().catch(() => false)
+      : undefined;
     const extraResults = await Promise.all(
       this.extraChecks.map(
         async (item): Promise<readonly [string, boolean]> => {
@@ -62,6 +69,9 @@ export default class HealthController {
 
     const checks: Record<string, boolean> = {
       ...dbChecks,
+      ...(secretStoreHealthy !== undefined
+        ? { secretStore: secretStoreHealthy }
+        : {}),
       ...Object.fromEntries(extraResults),
     };
 

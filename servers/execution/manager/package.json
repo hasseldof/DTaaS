@@ -28,6 +28,7 @@
     "@nestjs/common": "^11.2.7",
     "@nestjs/core": "^11.2.7",
     "@nestjs/platform-express": "^11.2.7",
+    "@opentelemetry/api": "^1.9.0",
     "cross-env": "^10.1.0",
     "dockerode": "^5.0.1",
     "jose": "^6.2.18",
