@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import DtaasAuthModule from '../auth/auth.module.js';
 import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
+import ProviderRegistryPersistenceModule from '../provider-registry/provider-registry-persistence.module.js';
 import CredentialBrokerService from './credential-broker.service.js';
 import CredentialPurgeWorker from './credential-purge.worker.js';
 import CredentialsController from './credentials.controller.js';
@@ -18,7 +19,7 @@ import InMemorySecretStore from './stores/in-memory-secret.store.js';
 import OpenBaoSecretStore from './stores/openbao-secret.store.js';
 
 @Module({
-  imports: [DtaasAuthModule],
+  imports: [DtaasAuthModule, ProviderRegistryPersistenceModule],
   controllers: [CredentialsController],
   providers: [
     {

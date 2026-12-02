@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
 import DtaasAuthModule from './auth/auth.module.js';
+import BootstrapModule from './bootstrap/bootstrap.module.js';
 import ProblemDetailsFilter from './common/errors/problem-details.filter.js';
 import ConfigModule from './config/config.module.js';
 import { CredentialsModule } from './credentials/index.js';
@@ -10,6 +11,7 @@ import {
   DtConfigurationInterpreter,
 } from './dt-configuration/index.js';
 import HealthModule from './health/health.module.js';
+import { ProviderRegistryModule } from './provider-registry/index.js';
 
 @Module({
   imports: [
@@ -17,6 +19,8 @@ import HealthModule from './health/health.module.js';
     DatabaseModule,
     DtaasAuthModule,
     CredentialsModule,
+    ProviderRegistryModule,
+    BootstrapModule,
     HealthModule,
   ],
   providers: [
