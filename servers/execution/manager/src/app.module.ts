@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { APP_FILTER } from '@nestjs/core';
+import { AssetsModule } from './assets/index.js';
 import DtaasAuthModule from './auth/auth.module.js';
 import BootstrapModule from './bootstrap/bootstrap.module.js';
 import ProblemDetailsFilter from './common/errors/problem-details.filter.js';
@@ -21,6 +22,7 @@ import { ProviderRegistryModule } from './provider-registry/index.js';
     CredentialsModule,
     ProviderRegistryModule,
     BootstrapModule,
+    AssetsModule,
     HealthModule,
   ],
   providers: [
