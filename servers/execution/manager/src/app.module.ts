@@ -12,6 +12,7 @@ import {
   DtConfigurationInterpreter,
 } from './dt-configuration/index.js';
 import HealthModule from './health/health.module.js';
+import { ProviderAdaptersModule } from './provider-adapters/index.js';
 import { ProviderRegistryModule } from './provider-registry/index.js';
 
 @Module({
@@ -23,6 +24,7 @@ import { ProviderRegistryModule } from './provider-registry/index.js';
     ProviderRegistryModule,
     BootstrapModule,
     AssetsModule,
+    ProviderAdaptersModule,
     HealthModule,
   ],
   providers: [
