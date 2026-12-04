@@ -13,6 +13,7 @@ import {
   InMemorySecretStore,
   SECRET_STORE,
 } from '../../src/credentials/index.js';
+import { EXECUTION_REPOSITORY } from '../../src/executions/index.js';
 import {
   DATABASE_HEALTH_CHECKER,
   type IDatabaseHealthChecker,
@@ -21,6 +22,7 @@ import { configureExecutionManagerApp } from '../../src/main.js';
 import { COMPUTE_PROVIDER_REPOSITORY } from '../../src/provider-registry/index.js';
 import InMemoryComputeProviderRepository from '../support/in-memory-compute-provider.repository.js';
 import InMemoryCredentialRepository from '../support/in-memory-credential.repository.js';
+import InMemoryExecutionRepository from '../support/in-memory-execution.repository.js';
 import InMemoryCredentialPurgeQueue from '../support/in-memory-credential-purge.queue.js';
 
 describe('Credentials & Compute Providers (e2e)', () => {
@@ -92,15 +94,17 @@ describe('Credentials & Compute Providers (e2e)', () => {
       .useValue(new InMemorySecretStore())
       .overrideProvider(COMPUTE_PROVIDER_REPOSITORY)
       .useValue(provRepo)
+      .overrideProvider(EXECUTION_REPOSITORY)
+      .useValue(new InMemoryExecutionRepository())
       .compile();
 
     app = moduleRef.createNestApplication();
     configureExecutionManagerApp(app, config);
     await app.init();
-  });
+  }, 15_000);
 
   afterAll(async () => {
-    await app.close();
+    await app?.close();
   });
 
   it('exercises FR25-FR29, NF5, NF6 and NF8 across Alice and Bob via REST', async () => {
@@ -151,7 +155,7 @@ describe('Credentials & Compute Providers (e2e)', () => {
       .expect(404);
 
     // FR29: Deleting credential referenced by compute provider returns 409 RFC 9457 Problem Details
-    // (proves CredentialsModule -> ComputeProvidersService DI wiring resolves across @Global modules!)
+    // (proves CredentialsModule -> ProviderRegistryPersistenceModule DI wiring resolves cleanly)
     const blockedDel = await request(app.getHttpServer())
       .delete(`/execution-manager/credentials/${credRes.body.id}`)
       .set('Authorization', `Bearer ${aliceJwt}`)

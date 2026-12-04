@@ -7,12 +7,10 @@ import ProblemDetailsFilter from './common/errors/problem-details.filter.js';
 import ConfigModule from './config/config.module.js';
 import { CredentialsModule } from './credentials/index.js';
 import DatabaseModule from './database/database.module.js';
-import {
-  DT_CONFIGURATION_INTERPRETER,
-  DtConfigurationInterpreter,
-} from './dt-configuration/index.js';
+import { ExecutionsModule } from './executions/index.js';
 import HealthModule from './health/health.module.js';
 import { MqttModule } from './mqtt/index.js';
+import OpenApiModule from './openapi/openapi.module.js';
 import { ProviderAdaptersModule } from './provider-adapters/index.js';
 import { ProviderRegistryModule } from './provider-registry/index.js';
 
@@ -27,15 +25,10 @@ import { ProviderRegistryModule } from './provider-registry/index.js';
     AssetsModule,
     ProviderAdaptersModule,
     MqttModule,
+    ExecutionsModule,
+    OpenApiModule,
     HealthModule,
   ],
-  providers: [
-    { provide: APP_FILTER, useClass: ProblemDetailsFilter },
-    {
-      provide: DT_CONFIGURATION_INTERPRETER,
-      useFactory: () => new DtConfigurationInterpreter(),
-    },
-  ],
-  exports: [DT_CONFIGURATION_INTERPRETER],
+  providers: [{ provide: APP_FILTER, useClass: ProblemDetailsFilter }],
 })
 export default class AppModule {}

@@ -80,10 +80,10 @@ describe('Health & Auth Guard (e2e)', () => {
     app = moduleRef.createNestApplication();
     configureExecutionManagerApp(app, config);
     await app.init();
-  });
+  }, 15_000);
 
   afterAll(async () => {
-    await app.close();
+    await app?.close();
   });
 
   it('serves /health/live unauthenticated at root and excludes it from route prefix', async () => {
