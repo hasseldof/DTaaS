@@ -1,0 +1,2 @@
+export const MQTT_BROKER = Symbol('MQTT_BROKER');
+export const EXECUTION_EVENT_PUBLISHER = Symbol('EXECUTION_EVENT_PUBLISHER');
