@@ -199,7 +199,7 @@ describe('DockerComputeProviderAdapter', () => {
       'stageAll',
       'putArchive',
       'container.start',
-      'exec:tar',
+      'exec:/bin/sh',
       expect.stringMatching(/^tmpfsBytes:[1-9]/),
     ]);
   });
@@ -233,7 +233,7 @@ describe('DockerComputeProviderAdapter', () => {
             startAndDrain: async () => '',
           };
         }
-        if (opts.Cmd[0] === 'tar') {
+        if (opts.Cmd.join(' ').includes('tar -xf')) {
           return {
             id: 'deliver-tar',
             inspect: async () => ({ Running: false, ExitCode: 0 }),

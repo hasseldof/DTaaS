@@ -1,7 +1,12 @@
 import { Readable } from 'node:stream';
 import { describe, expect, it } from '@jest/globals';
 import tar from 'tar-stream';
-import { buildRuntimeBundleTar } from '../../../src/provider-adapters/index.js';
+import { AppError } from '../../../src/common/errors/app.error.js';
+import {
+  buildRuntimeBundleTar,
+  deliverRuntimeBundleTmpfs,
+  type IDockerContainer,
+} from '../../../src/provider-adapters/index.js';
 
 async function extractBuffer(buf: Buffer): Promise<
   Array<{
@@ -74,5 +79,57 @@ describe('docker-tmpfs-delivery', () => {
         content: '',
       },
     ]);
+  });
+
+  it('delivers runtime bundle via exact-byte head pipe and demuxes failure on non-zero exit', async () => {
+    const tarBuf = await buildRuntimeBundleTar('{"ok":true}', 1000, 1000);
+    const seenExecs: Array<{
+      Cmd: string[];
+      AttachStdin?: boolean;
+      AttachStdout?: boolean;
+      AttachStderr?: boolean;
+      Tty?: boolean;
+      payload?: Buffer;
+    }> = [];
+
+    const containerOk = {
+      exec: async (options: {
+        readonly Cmd: string[];
+        readonly AttachStdin?: boolean;
+        readonly AttachStdout?: boolean;
+        readonly AttachStderr?: boolean;
+        readonly Tty?: boolean;
+      }) => ({
+        id: 'exec-ok',
+        startAndDrain: async (stdinPayload?: Buffer) => {
+          seenExecs.push({ ...options, payload: stdinPayload });
+          return '';
+        },
+        inspect: async () => ({ Running: false, ExitCode: 0 }),
+      }),
+    } as unknown as IDockerContainer;
+
+    await deliverRuntimeBundleTmpfs(containerOk, tarBuf);
+    expect(seenExecs).toHaveLength(1);
+    expect(seenExecs[0]?.Cmd).toEqual([
+      '/bin/sh',
+      '-c',
+      `head -c ${tarBuf.byteLength} | tar -xf - -C /run/dt-runtime`,
+    ]);
+    expect(seenExecs[0]?.AttachStdin).toBe(true);
+    expect(seenExecs[0]?.Tty).toBe(false);
+    expect(seenExecs[0]?.payload?.equals(tarBuf)).toBe(true);
+
+    const containerFail = {
+      exec: async () => ({
+        id: 'exec-fail',
+        startAndDrain: async () => 'tar: short read',
+        inspect: async () => ({ Running: false, ExitCode: 2 }),
+      }),
+    } as unknown as IDockerContainer;
+
+    await expect(
+      deliverRuntimeBundleTmpfs(containerFail, tarBuf),
+    ).rejects.toThrow(AppError);
   });
 });

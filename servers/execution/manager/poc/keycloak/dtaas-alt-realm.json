@@ -1,0 +1,55 @@
+{
+  "realm": "dtaas-alt",
+  "enabled": true,
+  "sslRequired": "none",
+  "accessTokenLifespan": 3600,
+  "clients": [
+    {
+      "clientId": "execution-manager",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "em-alt-client-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false
+    },
+    {
+      "clientId": "em-test-client",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "fullScopeAllowed": false,
+      "protocolMappers": [
+        {
+          "name": "execms-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "execution-manager",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "alice-alt@dtaas.local",
+      "firstName": "Alice",
+      "lastName": "Alt",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "alice-pass",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

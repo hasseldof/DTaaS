@@ -9,6 +9,7 @@ import type {
   BuiltContainerCreateOptions,
   BuiltNetworkCreateOptions,
 } from './docker-container.builder.js';
+import { demuxDockerStream } from './docker-log-demuxer.js';
 
 export interface IDockerContainerInspect {
   readonly Id: string;
@@ -114,6 +115,9 @@ function readExecStream(
       if (err !== undefined) {
         reject(err instanceof Error ? err : new Error(describeError(err)));
       } else {
+        if ('end' in duplex && typeof duplex.end === 'function') {
+          duplex.end();
+        }
         resolve(Buffer.concat(chunks));
       }
     };
@@ -144,7 +148,6 @@ function readExecStream(
 
     if (stdinPayload !== undefined) {
       duplex.write(stdinPayload);
-      duplex.end();
     }
   });
 }
@@ -176,7 +179,7 @@ function wrapContainer(container: Dockerode.Container): IDockerContainer {
             stdin: stdinPayload !== undefined,
           });
           const raw = await readExecStream(stream, stdinPayload, signal);
-          return raw.toString('utf8');
+          return demuxDockerStream(raw);
         },
       };
     },
@@ -239,10 +242,31 @@ function wrapDockerode(docker: Dockerode): IDockerClient {
             reject(abortErr);
           };
           signal?.addEventListener('abort', onAbort, { once: true });
-          docker.modem.followProgress(stream, (progressErr) => {
+          docker.modem.followProgress(stream, (progressErr, output) => {
             signal?.removeEventListener('abort', onAbort);
-            if (progressErr) reject(progressErr);
-            else resolve();
+            if (progressErr) {
+              reject(progressErr);
+              return;
+            }
+            const failure = Array.isArray(output)
+              ? (
+                  output as Array<{
+                    error?: string;
+                    errorDetail?: { message?: string };
+                  }>
+                ).find((item) => item.error || item.errorDetail?.message)
+              : undefined;
+            if (failure) {
+              reject(
+                new Error(
+                  failure.errorDetail?.message ??
+                    failure.error ??
+                    `Failed to pull image "${image}"`,
+                ),
+              );
+              return;
+            }
+            resolve();
           });
         });
       }),

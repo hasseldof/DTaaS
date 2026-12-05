@@ -1,0 +1,26 @@
+http:
+  routers:
+    em-health:
+      rule: "PathPrefix(`/execution-manager/health/`)"
+      priority: 120
+      entryPoints: [web]
+      middlewares: [strip-em-health-prefix]
+      service: execution-manager
+
+    em-api:
+      rule: "PathPrefix(`/execution-manager`)"
+      priority: 100
+      entryPoints: [web]
+      service: execution-manager
+
+  middlewares:
+    strip-em-health-prefix:
+      stripPrefix:
+        prefixes: ["/execution-manager"]
+
+  services:
+    execution-manager:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://execution-manager:4004"

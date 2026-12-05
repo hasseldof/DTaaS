@@ -1,0 +1,33 @@
+computeProviders:
+  - name: platform-docker
+    displayName: PoC Platform Docker (Socket Proxy)
+    providerKind: docker
+    os: linux
+    arch: amd64
+    isContinuousSupported: true
+    maxJobDurationSec: 0
+    priority: 10
+    capabilities:
+      gpuCount: 0
+      defaultLimits:
+        pidsLimit: 256
+    config:
+      url: http://docker-socket-proxy:2375
+      defaultUser: "1000:1000"
+
+  - name: platform-docker-tls
+    displayName: PoC Platform Docker (mTLS)
+    providerKind: docker
+    os: linux
+    arch: amd64
+    isContinuousSupported: true
+    maxJobDurationSec: 0
+    priority: 5
+    credentialName: platform-docker-tls-cert
+    capabilities:
+      gpuCount: 0
+      defaultLimits:
+        pidsLimit: 256
+    config:
+      url: https://docker-remote-tls:2376
+      defaultUser: "1000:1000"

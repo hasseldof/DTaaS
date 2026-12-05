@@ -129,7 +129,7 @@ export function buildContainerCreateOptions(
   const withRuntimeBundle = needsDockerRuntimeBundle(config);
   const commandSpec = withRuntimeBundle
     ? wrapWithReadyGate(executeCmd)
-    : { Entrypoint: [], Cmd: [...executeCmd] };
+    : { Entrypoint: [executeCmd[0]], Cmd: executeCmd.slice(1) };
 
   const env = [`DTAAS_EXECUTION_ID=${executionId}`];
   if (withRuntimeBundle) {

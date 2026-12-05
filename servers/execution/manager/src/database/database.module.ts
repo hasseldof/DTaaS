@@ -4,8 +4,8 @@ import {
   Inject,
   Logger,
   Module,
-  type OnApplicationBootstrap,
   type OnModuleDestroy,
+  type OnModuleInit,
   Optional,
 } from '@nestjs/common';
 import { Pool } from 'pg';
@@ -25,9 +25,19 @@ const MIGRATION_LOCK_KEYS = {
   providers: 4_004_003,
 } as const;
 
-function createPool(url: string | undefined, max: number): Pool | undefined {
+const POOL_LOGGER = new Logger('DatabasePool');
+
+function createPool(
+  url: string | undefined,
+  max: number,
+  label: string,
+): Pool | undefined {
   if (!url) return undefined;
-  return new Pool({ connectionString: url, max });
+  const pool = new Pool({ connectionString: url, max });
+  pool.on('error', (error: Error) => {
+    POOL_LOGGER.warn(`PostgreSQL idle pool error (${label}): ${error.message}`);
+  });
+  return pool;
 }
 
 function migrationsPath(
@@ -46,6 +56,7 @@ function migrationsPath(
         createPool(
           config.getDatabase().executionsUrl,
           config.getDatabase().poolMax,
+          'executions',
         ),
     },
     {
@@ -55,6 +66,7 @@ function migrationsPath(
         createPool(
           config.getDatabase().credentialsUrl,
           config.getDatabase().poolMax,
+          'credentials',
         ),
     },
     {
@@ -64,6 +76,7 @@ function migrationsPath(
         createPool(
           config.getDatabase().providersUrl,
           config.getDatabase().poolMax,
+          'providers',
         ),
     },
     DatabaseHealthService,
@@ -77,9 +90,7 @@ function migrationsPath(
     DatabaseHealthService,
   ],
 })
-export default class DatabaseModule
-  implements OnApplicationBootstrap, OnModuleDestroy
-{
+export default class DatabaseModule implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(DatabaseModule.name);
 
   constructor(
@@ -95,7 +106,7 @@ export default class DatabaseModule
     private readonly providersPool?: Pool,
   ) {}
 
-  async onApplicationBootstrap(): Promise<void> {
+  async onModuleInit(): Promise<void> {
     if (!this.config.getDatabase().autoMigrate) return;
 
     await this.migrateIfPresent(

@@ -11,7 +11,7 @@ RUN yarn build
 
 FROM node:26.10.0-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git \
+  && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /dtaas/execution-manager
 COPY --from=build --chown=node:node /dtaas/execution-manager/dist ./dist

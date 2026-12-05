@@ -67,8 +67,13 @@ export async function deliverRuntimeBundleTmpfs(
   tarBuffer: Buffer,
   signal?: AbortSignal,
 ): Promise<void> {
+  // Read exact tar byte count so `tar -xf -` exits immediately without waiting for TCP half-close FIN.
   const exec = await container.exec({
-    Cmd: ['tar', '-xf', '-', '-C', '/run/dt-runtime'],
+    Cmd: [
+      '/bin/sh',
+      '-c',
+      `head -c ${tarBuffer.byteLength} | tar -xf - -C /run/dt-runtime`,
+    ],
     AttachStdin: true,
     AttachStdout: true,
     AttachStderr: true,

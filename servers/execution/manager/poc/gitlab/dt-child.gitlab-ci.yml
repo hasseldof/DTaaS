@@ -1,0 +1,47 @@
+# Reference reusable DTaaS downstream child pipeline for Execution Manager (Option A)
+# Triggered by .gitlab-ci.yml with forward:pipeline_variables: true.
+#
+# Execution Manager injects:
+#   - DTAAS_EXECUTION_ID: UUID of the execution (searched during retry/reconcile discovery)
+#   - DTName: logical DT identifier / scenario name
+#   - RunnerTag (optional): GitLab runner tag
+#   - DTAAS_RUNTIME_CONFIG: file variable path containing connections, parameters, and stagedAssets
+
+stages:
+  - prepare
+  - execute
+
+variables:
+  GIT_STRATEGY: fetch
+
+prepare_dt:
+  stage: prepare
+  image: alpine:3.21
+  script:
+    - echo "Preparing execution ${DTAAS_EXECUTION_ID} (DT=${DTName:-unknown})"
+    - test -f "${DTAAS_RUNTIME_CONFIG}"
+    - touch .dtaas-prepared
+  artifacts:
+    paths:
+      - .dtaas-prepared
+    when: always
+
+execute_dt:
+  stage: execute
+  image: alpine:3.21
+  needs: ["prepare_dt"]
+  script:
+    - echo "GITLAB_EXECUTE_START execId=${DTAAS_EXECUTION_ID} dt=${DTName:-unknown}"
+    - |
+      if [ "${DTName:-}" = "at-oneoff-failing" ]; then
+        echo "GITLAB_SIMULATED_FAILURE" >&2
+        exit 1
+      elif [ -f lifecycle/execute ]; then
+        chmod +x lifecycle/execute
+        ./lifecycle/execute
+      else
+        cat "${DTAAS_RUNTIME_CONFIG}" >/dev/null
+        echo "GITLAB_EXECUTE_OK"
+      fi
+  after_script:
+    - echo "GITLAB_AFTER_SCRIPT_DRAIN execId=${DTAAS_EXECUTION_ID}"

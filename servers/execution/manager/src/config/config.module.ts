@@ -10,7 +10,7 @@ import ConfigService from './config.service.js';
 @Global()
 @Module({
   providers: [
-    ConfigService,
+    { provide: ConfigService, useFactory: () => new ConfigService() },
     { provide: CONFIG_SERVICE, useExisting: ConfigService },
     { provide: CLOCK_TOKEN, useClass: SystemClock },
     {

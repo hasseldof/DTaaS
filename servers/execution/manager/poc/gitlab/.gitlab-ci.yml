@@ -1,0 +1,19 @@
+# Reference reusable DTaaS parent GitLab CI pipeline for Execution Manager (Option A)
+# Triggers dt-child.gitlab-ci.yml as a downstream child pipeline and forwards all
+# Execution Manager pipeline variables (DTAAS_EXECUTION_ID, DTName, RunnerTag,
+# DTAAS_RUNTIME_CONFIG).
+#
+# Required project setting on GitLab 17.7+:
+#   Settings -> CI/CD -> Variables -> Minimum role to use pipeline variables: Developer (or Maintainer for API triggers)
+
+stages:
+  - trigger
+
+trigger_dt:
+  stage: trigger
+  trigger:
+    include:
+      - local: dt-child.gitlab-ci.yml
+    strategy: depend
+    forward:
+      pipeline_variables: true

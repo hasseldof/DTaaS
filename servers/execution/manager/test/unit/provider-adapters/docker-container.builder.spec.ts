@@ -88,8 +88,8 @@ describe('docker-container.builder', () => {
     expect(containerOpts.name).toBe('dtaas-exec-exec-1');
     expect(containerOpts.User).toBe('1000:1000');
     expect(containerOpts.WorkingDir).toBe('/workspace');
-    expect(containerOpts.Entrypoint).toEqual([]);
-    expect(containerOpts.Cmd).toEqual(['/workspace/run.sh']);
+    expect(containerOpts.Entrypoint).toEqual(['/workspace/run.sh']);
+    expect(containerOpts.Cmd).toEqual([]);
     expect(containerOpts.Env).toEqual(['DTAAS_EXECUTION_ID=exec-1']);
     expect(containerOpts.HostConfig.Privileged).toBe(false);
     expect(containerOpts.HostConfig.AutoRemove).toBe(false);

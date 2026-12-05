@@ -1,0 +1,246 @@
+name: dtaas-execms-poc
+
+networks:
+  dtaas-edge:
+    driver: bridge
+  dtaas-em-control:
+    driver: bridge
+    internal: true
+
+volumes:
+  execms-pg-data:
+  openbao-data:
+  openbao-auth:
+  poc-certs:
+
+services:
+  execms-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: execms
+      POSTGRES_PASSWORD: execms_poc_pass
+      POSTGRES_DB: postgres
+    volumes:
+      - execms-pg-data:/var/lib/postgresql/data
+      - ./postgres/init-dbs.sql:/docker-entrypoint-initdb.d/01-init-dbs.sql:ro
+    networks:
+      - dtaas-em-control
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U execms -d execms_executions"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  poc-certs-init:
+    build:
+      context: ./certs
+    restart: "no"
+    volumes:
+      - poc-certs:/certs
+    networks:
+      - dtaas-em-control
+
+  openbao:
+    image: openbao/openbao:2.4.4
+    command: ["server", "-config=/openbao/config/openbao.hcl"]
+    cap_add:
+      - IPC_LOCK
+    depends_on:
+      poc-certs-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./openbao/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - poc-certs:/certs:ro
+      - openbao-data:/openbao/file
+    networks:
+      - dtaas-em-control
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null 'http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200'",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  openbao-init:
+    image: openbao/openbao:2.4.4
+    restart: "no"
+    entrypoint: ["/bin/sh", "/init-openbao.sh"]
+    depends_on:
+      openbao:
+        condition: service_healthy
+    volumes:
+      - ./openbao/init-openbao.sh:/init-openbao.sh:ro
+      - poc-certs:/certs:ro
+      - openbao-auth:/openbao-auth
+    networks:
+      - dtaas-em-control
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.1
+    environment:
+      CONTAINERS: "1"
+      POST: "1"
+      EXEC: "1"
+      NETWORKS: "1"
+      IMAGES: "1"
+      PING: "1"
+      VERSION: "1"
+      EVENTS: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - dtaas-em-control
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://127.0.0.1:2375/_ping",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  docker-remote-tls:
+    image: node:24-alpine
+    command: ["node", "/app/server.mjs"]
+    depends_on:
+      poc-certs-init:
+        condition: service_completed_successfully
+      docker-socket-proxy:
+        condition: service_healthy
+    volumes:
+      - ./docker-remote-tls/server.mjs:/app/server.mjs:ro
+      - poc-certs:/certs:ro
+    networks:
+      - dtaas-em-control
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.7.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://keycloak:8080
+      KC_HOSTNAME_STRICT: "false"
+    ports:
+      - "18080:8080"
+    volumes:
+      - ./keycloak/dtaas-realm.json:/opt/keycloak/data/import/dtaas-realm.json:ro
+      - ./keycloak/dtaas-alt-realm.json:/opt/keycloak/data/import/dtaas-alt-realm.json:ro
+    networks:
+      - dtaas-edge
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /realms/dtaas/.well-known/openid-configuration HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q 200",
+        ]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  rabbitmq:
+    image: rabbitmq:4.4.0-management
+    environment:
+      RABBITMQ_DEFAULT_USER: dtaas_execution_manager
+      RABBITMQ_DEFAULT_PASS: em-poc-mqtt-pass
+    ports:
+      - "11883:1883"
+    volumes:
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    networks:
+      - dtaas-edge
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  test-stubs:
+    build:
+      context: ./test-stubs
+    ports:
+      - "18090:8090"
+      - "18443:8443"
+    depends_on:
+      poc-certs-init:
+        condition: service_completed_successfully
+    volumes:
+      - poc-certs:/certs:ro
+    networks:
+      - dtaas-edge
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q -O /dev/null http://127.0.0.1:8090/health",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  execution-manager:
+    build:
+      context: ../../../..
+      dockerfile: developer/check/execution-manager.dockerfile
+    command:
+      - "/bin/sh"
+      - "-c"
+      - "export EXECUTION_MANAGER_OPENBAO_ROLE_ID=$$(cat /openbao-auth/role_id | tr -d '\\r\\n') && exec node dist/src/main.js --config /etc/dtaas/execution-manager.poc.yaml"
+    depends_on:
+      execms-postgres:
+        condition: service_healthy
+      openbao-init:
+        condition: service_completed_successfully
+      docker-socket-proxy:
+        condition: service_healthy
+      docker-remote-tls:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      GIT_SSL_CAINFO: /certs/ca-bundle.crt
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
+    volumes:
+      - ./config/execution-manager.poc.yaml:/etc/dtaas/execution-manager.poc.yaml:ro
+      - ./config/platform-credentials.poc.yaml:/etc/dtaas/platform-credentials.poc.yaml:ro
+      - ./config/platform-providers.poc.yaml:/etc/dtaas/platform-providers.poc.yaml:ro
+      - poc-certs:/certs:ro
+      - openbao-auth:/openbao-auth:ro
+    networks:
+      - dtaas-edge
+      - dtaas-em-control
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4004/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  traefik:
+    image: traefik:v3.7.14
+    command:
+      - "--entryPoints.web.address=:80"
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      - "--providers.file.watch=false"
+    ports:
+      - "18088:80"
+    depends_on:
+      execution-manager:
+        condition: service_healthy
+    volumes:
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+    networks:
+      - dtaas-edge

@@ -1,0 +1,59 @@
+server:
+  hostname: 0.0.0.0
+  port: 4004
+  routePrefix: execution-manager
+
+database:
+  executionsUrl: postgresql://execms:execms_poc_pass@execms-postgres:5432/execms_executions
+  credentialsUrl: postgresql://execms:execms_poc_pass@execms-postgres:5432/execms_credentials
+  providersUrl: postgresql://execms:execms_poc_pass@execms-postgres:5432/execms_providers
+  autoMigrate: true
+  poolMax: 10
+
+auth:
+  mode: oidc
+  issuerUrl: http://keycloak:8080/realms/dtaas
+  jwksUri: http://keycloak:8080/realms/dtaas/protocol/openid-connect/certs
+  audience: execution-manager
+  clockSkewSec: 2
+  jwksCooldownSec: 5
+
+credentials:
+  storeKind: openbao
+  file: /etc/dtaas/platform-credentials.poc.yaml
+  openbao:
+    url: http://openbao:8200
+    mountPath: secret
+    secretIdFile: /openbao-auth/secret_id
+    timeoutMs: 5000
+  orphanGrantGraceSec: 60
+  orphanGrantPollSec: 15
+
+providerRegistry:
+  file: /etc/dtaas/platform-providers.poc.yaml
+  deleteMarkerTtlSec: 30
+
+executions:
+  startDeadlineSec: 15
+  observeIntervalSec: 1
+  observeTimeoutSec: 10
+  abortGraceSec: 10
+  tickerIntervalMs: 500
+  dockerDefaultStopTimeoutSec: 5
+  actionHeartbeatSec: 15
+  gitlabClockSkewSec: 30
+
+assets:
+  maxFiles: 2000
+  maxTotalBytes: 104857600
+  gitTimeoutMs: 30000
+
+mqtt:
+  enabled: true
+  url: mqtt://rabbitmq:1883
+  username: dtaas_execution_manager
+  password: em-poc-mqtt-pass
+  clientIdPrefix: dtaas_execution_manager
+  topicPrefix: dtaas/execution-manager
+  eventMaxAgeSec: 86400
+  shutdownTimeoutMs: 3000
