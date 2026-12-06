@@ -1,0 +1,40 @@
+schemaVersion: "0.1-alpha"
+metadata:
+  dtId: gitlab-oneoff
+  version: "1.0.0"
+
+assets:
+  parameters:
+    simulationStep: 0.1
+    durationSec: 10
+  items:
+    - name: baseline-data
+      assetType: data
+      mode: link
+      alias: baseline-series
+      store:
+        type: http
+        uri: https://data.example.org/datasets/baseline
+
+infrastructure:
+  platform: GITLAB_CI
+  computeProvider:
+    scope: user
+    name: alice-gitlab
+  os: linux
+  arch: amd64
+  mode: ONE_OFF
+  timeouts:
+    maxRuntimeSec: 300
+  options:
+    dtName: mass-spring-damper
+    ref: main
+    runnerTag: docker
+
+externalServices:
+  - alias: metrics-sink
+    serviceType: custom
+    endpoint: https://metrics.example.org/ingest
+    credentialRef:
+      scope: user
+      name: metrics-token

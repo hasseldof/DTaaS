@@ -1,0 +1,51 @@
+schemaVersion: "0.1-alpha"
+metadata:
+  dtId: docker-continuous-lifecycle
+  version: "0.9.0"
+
+assets:
+  lifecycle:
+    execute:
+      - "/dt/lifecycle/execute"
+    save:
+      - "/dt/lifecycle/save"
+    terminate:
+      - "/dt/lifecycle/terminate"
+  parameters:
+    continuous: true
+    checkpointDir: /tmp/checkpoints
+  items:
+    - name: continuous-dt
+      assetType: dt
+      mode: stage
+      mountPath: /dt
+      store:
+        type: inline
+        files:
+          lifecycle/execute: |
+            #!/bin/sh
+            trap 'echo "caught SIGTERM"; exit 0' TERM INT
+            echo "continuous dt active"
+            while true; do sleep 1; done
+          lifecycle/save: |
+            #!/bin/sh
+            echo "checkpoint saved"
+          lifecycle/terminate: |
+            #!/bin/sh
+            echo "graceful shutdown complete"
+
+infrastructure:
+  platform: DOCKER
+  os: linux
+  arch: amd64
+  mode: CONTINUOUS
+  runtimeImage: alpine:3.21
+  resources:
+    cpuCores: 0.5
+    memoryMb: 128
+    pidsLimit: 64
+  timeouts:
+    stagingTimeoutSec: 30
+    maxRuntimeSec: 0
+    saveTimeoutSec: 15
+    terminateTimeoutSec: 15

@@ -1,0 +1,71 @@
+schemaVersion: "0.1-alpha"
+metadata:
+  dtId: docker-oneoff-git-connected
+  version: "1.2.0"
+
+assets:
+  lifecycle:
+    execute:
+      - "/dt/lifecycle/execute"
+  parameters:
+    timeHorizonSec: 60
+  items:
+    - name: dt-repo
+      assetType: dt
+      mode: stage
+      mountPath: /dt
+      credentialRef:
+        scope: user
+        name: git-asset-token
+      store:
+        type: git
+        uri: https://git.example.org/dtaas/spring-damper-dt.git
+        ref: v1.0.0
+        subpath: subpath-dt
+    - name: reference-dataset
+      assetType: data
+      mode: link
+      alias: historical-data
+      credentialRef:
+        scope: user
+        name: data-api-token
+      store:
+        type: http
+        uri: https://data.example.org/datasets/series-1
+
+infrastructure:
+  platform: DOCKER
+  computeProvider:
+    scope: platform
+    name: platform-docker
+  os: linux
+  arch: amd64
+  mode: ONE_OFF
+  runtimeImage: alpine:3.21
+  resources:
+    cpuCores: 1
+    memoryMb: 256
+    pidsLimit: 128
+  timeouts:
+    stagingTimeoutSec: 60
+    maxRuntimeSec: 300
+
+externalServices:
+  - alias: telemetry-influx
+    serviceType: influxdb
+    endpoint: https://influx.example.org/api/v2/write
+    config:
+      bucket: dt-telemetry
+    credentialRef:
+      scope: user
+      name: influx-token
+
+physicalTwins:
+  - alias: rig-physical-twin
+    protocol: http
+    endpoint: https://pt.example.org/rig-01/telemetry
+    parameters:
+      samplingHz: 10
+    credentialRef:
+      scope: user
+      name: pt-token
