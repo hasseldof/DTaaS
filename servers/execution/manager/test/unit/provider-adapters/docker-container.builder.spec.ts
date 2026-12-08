@@ -15,6 +15,7 @@ function makeSnapshot(
     computeProviderId: 'cp-1',
     name: 'local-docker',
     providerKind: 'docker',
+    maxJobDurationSec: 0,
     config: { url: 'http://docker-socket-proxy:2375', defaultUser },
     capabilities: { gpuCount: 0, defaultLimits },
   };
@@ -24,33 +25,35 @@ function makeConfig(
   overrides: Partial<NormalizedDtConfig> = {},
 ): NormalizedDtConfig {
   return {
-    schemaVersion: '0.1-alpha',
-    metadata: { dtId: 'dt-1', version: '1.0.0' },
-    stagedArtifacts: [
+    manifest: {
+      id: 'dt-1',
+      version: '1.0.0',
+      mode: 'one_off',
+      workingDir: '/workspace',
+      lifecycle: {
+        execute: ['/workspace/run.sh'],
+      },
+    },
+    assets: [
       {
         name: 'main-dt',
-        assetType: 'dt',
-        mountPath: '/workspace',
-        source: { kind: 'inline', files: { 'run.sh': 'echo hi' } },
+        mode: 'stage',
+        targetPath: '/workspace',
+        source: { type: 'inline', files: { 'run.sh': 'echo hi' } },
       },
     ],
-    runtimeConnections: [],
-    runtimeParameters: {},
-    compute: {
-      platform: 'DOCKER',
-      mode: 'ONE_OFF',
-      runtimeImage: 'alpine:3.20',
+    infrastructure: {
+      image: 'alpine:3.20',
       timeouts: {
-        stagingTimeoutSec: 60,
+        stagingSec: 60,
         maxRuntimeSec: 300,
-        saveTimeoutSec: 30,
-        terminateTimeoutSec: 30,
+        saveSec: 30,
+        terminateSec: 30,
       },
     },
-    lifecycleCommands: {
-      execute: ['/workspace/run.sh'],
-    },
-    rawDocument: {},
+    externalServices: [],
+    physicalTwins: [],
+    rawDocuments: [],
     ...overrides,
   };
 }
@@ -71,7 +74,7 @@ describe('docker-container.builder', () => {
     expect(() => parseNonRootUser('root')).toThrow(/non-root/);
   });
 
-  it('builds offline hardened container without dangling DTAAS_RUNTIME_CONFIG or tmpfs gate', () => {
+  it('builds offline hardened container without dangling DTAAS_RUNTIME_CONFIG or tmpfs gate and omits WorkingDir when unset', () => {
     const netOpts = buildNetworkCreateOptions('exec-1', makeConfig());
     expect(netOpts).toEqual({
       Name: 'dtaas-exec-exec-1',
@@ -100,29 +103,47 @@ describe('docker-container.builder', () => {
     expect(containerOpts.HostConfig.Tmpfs).toBeUndefined();
     expect(containerOpts.HostConfig.PidsLimit).toBe(256);
     expect(containerOpts.HostConfig.NetworkMode).toBe('dtaas-exec-exec-1');
+
+    // When workingDir is omitted, Docker inherits the image's built-in WORKDIR
+    const prebuilt = buildContainerCreateOptions(
+      'exec-pb',
+      makeConfig({
+        manifest: {
+          id: 'prebuilt',
+          version: null,
+          mode: 'one_off',
+          lifecycle: { execute: ['python3', 'app.py'] },
+        },
+        assets: [],
+      }),
+      makeSnapshot(),
+    );
+    expect(prebuilt.WorkingDir).toBeUndefined();
   });
 
   it('configures egress bridge, ready-gate Entrypoint, uid-matched tmpfs, and MiB/NanoCpus limits when runtime connections/resources exist', () => {
     const cfg = makeConfig({
-      runtimeConnections: [
+      manifest: {
+        id: 'dt-1',
+        version: '1.0.0',
+        mode: 'continuous',
+        workingDir: '/workspace',
+        lifecycle: { execute: ['/workspace/run.sh'] },
+        parameters: { alpha: 1 },
+      },
+      externalServices: [
         {
-          alias: 'db',
-          origin: 'external_service',
-          kind: 'influxdb',
+          name: 'db',
           endpoint: 'https://influx.lab.example.org:8086',
         },
       ],
-      runtimeParameters: { alpha: 1 },
-      compute: {
-        platform: 'DOCKER',
-        mode: 'CONTINUOUS',
-        runtimeImage: 'python:3.12-slim',
+      infrastructure: {
+        image: 'python:3.12-slim',
         resources: { cpuCores: 1.5, memoryMb: 512, pidsLimit: 128 },
         timeouts: {
-          stagingTimeoutSec: 60,
-          maxRuntimeSec: 0,
-          saveTimeoutSec: 30,
-          terminateTimeoutSec: 30,
+          stagingSec: 60,
+          saveSec: 30,
+          terminateSec: 30,
         },
       },
     });
@@ -138,7 +159,7 @@ describe('docker-container.builder', () => {
     expect(opts.User).toBe('1005:1005');
     expect(opts.Env).toEqual([
       'DTAAS_EXECUTION_ID=exec-2',
-      'DTAAS_RUNTIME_CONFIG=/run/dt-runtime/connections.json',
+      'DTAAS_RUNTIME_CONFIG=/run/dt-runtime/runtime-config.json',
     ]);
     expect(opts.Entrypoint[0]).toBe('/bin/sh');
     expect(opts.Entrypoint[2]).toContain('/run/dt-runtime/.ready');

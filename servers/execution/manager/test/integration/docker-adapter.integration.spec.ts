@@ -112,6 +112,7 @@ describeLive(
         providerKind: 'docker',
         config: { url: LIVE_DOCKER_TLS_URL, defaultUser: '1000:1000' },
         capabilities: {},
+        maxJobDurationSec: 0,
       };
       const proxySnapshot: ComputeProviderSnapshot = {
         computeProviderId: generateUuidV7(),
@@ -119,6 +120,7 @@ describeLive(
         providerKind: 'docker',
         config: { url: LIVE_DOCKER_PROXY_URL, defaultUser: '1000:1000' },
         capabilities: {},
+        maxJobDurationSec: 0,
       };
 
       const pgIp = inspectControlPlaneIp('execms-postgres');
@@ -128,45 +130,46 @@ describeLive(
       const execId1 = generateUuidV7();
       const resources1: ProviderResourceRef[] = [];
       const cfg1: NormalizedDtConfig = {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'int-git-tls', version: '1.0.0' },
-        stagedArtifacts: [
+        manifest: {
+          id: 'int-git-tls',
+          version: '1.0.0',
+          mode: 'continuous',
+          lifecycle: {
+            execute: ['/dt/lifecycle/execute'],
+            save: [
+              '/bin/sh',
+              '-c',
+              `echo "SAVE_DEMUX_OUT" && ! nc -z -w 1 ${pgIp} 5432 && ! nc -z -w 1 ${baoIp} 8200 && ! nc -z -w 1 ${spIp} 2375 && echo "NF12_OFFLINE_OK"`,
+            ],
+          },
+          parameters: { continuous: true },
+        },
+        assets: [
           {
             name: 'dt-git',
-            assetType: 'dt',
-            mountPath: '/dt',
+            mode: 'stage',
+            targetPath: '/dt',
             source: {
-              kind: 'git',
+              type: 'git',
               uri: `${LIVE_STUBS_HTTPS_URL}/git/at-private.git`,
-              ref: 'v1.0.0',
+              tag: 'v1.0.0',
               subpath: 'subpath-dt',
+              credentialRef: { scope: 'user', name: 'git-pat' },
             },
-            credentialRef: { scope: 'user', name: 'git-pat' },
           },
         ],
-        runtimeConnections: [],
-        runtimeParameters: { continuous: true },
-        compute: {
-          platform: 'DOCKER',
-          mode: 'CONTINUOUS',
-          runtimeImage: 'alpine:3.21',
+        externalServices: [],
+        physicalTwins: [],
+        infrastructure: {
+          image: 'alpine:3.21',
           resources: { pidsLimit: 64 },
           timeouts: {
-            stagingTimeoutSec: 30,
-            maxRuntimeSec: 0,
-            saveTimeoutSec: 15,
-            terminateTimeoutSec: 15,
+            stagingSec: 30,
+            saveSec: 15,
+            terminateSec: 15,
           },
         },
-        lifecycleCommands: {
-          execute: ['/dt/lifecycle/execute'],
-          save: [
-            '/bin/sh',
-            '-c',
-            `echo "SAVE_DEMUX_OUT" && ! nc -z -w 1 ${pgIp} 5432 && ! nc -z -w 1 ${baoIp} 8200 && ! nc -z -w 1 ${spIp} 2375 && echo "NF12_OFFLINE_OK"`,
-          ],
-        },
-        rawDocument: {},
+        rawDocuments: [],
       };
       createdExecIds.push({
         executionId: execId1,
@@ -207,7 +210,7 @@ describeLive(
       const saveRes = await adapter.runScript({
         executionId: execId1,
         phase: 'save',
-        command: cfg1.lifecycleCommands!.save!,
+        command: cfg1.manifest.lifecycle.save!,
         config: cfg1,
         snapshot: tlsSnapshot,
         resources: resources1,
@@ -266,15 +269,20 @@ describeLive(
       const execId2 = generateUuidV7();
       const resources2: ProviderResourceRef[] = [];
       const cfg2: NormalizedDtConfig = {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'int-egress-nf12', version: '1.0.0' },
-        stagedArtifacts: [
+        manifest: {
+          id: 'int-egress-nf12',
+          version: '1.0.0',
+          mode: 'one_off',
+          lifecycle: { execute: ['/dt/probe.sh'] },
+          parameters: {},
+        },
+        assets: [
           {
             name: 'probe',
-            assetType: 'dt',
-            mountPath: '/dt',
+            mode: 'stage',
+            targetPath: '/dt',
             source: {
-              kind: 'inline',
+              type: 'inline',
               files: {
                 'probe.sh': [
                   '#!/bin/sh',
@@ -293,28 +301,23 @@ describeLive(
             },
           },
         ],
-        runtimeConnections: [
+        externalServices: [
           {
-            alias: 'ce-api',
-            origin: 'external_service',
-            kind: 'custom',
+            name: 'ce-api',
             endpoint: 'http://127.0.0.1:18090/ce/ping',
           },
         ],
-        runtimeParameters: {},
-        compute: {
-          platform: 'DOCKER',
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
+        physicalTwins: [],
+        infrastructure: {
+          image: 'alpine:3.21',
           timeouts: {
-            stagingTimeoutSec: 30,
+            stagingSec: 30,
             maxRuntimeSec: 30,
-            saveTimeoutSec: 15,
-            terminateTimeoutSec: 15,
+            saveSec: 15,
+            terminateSec: 15,
           },
         },
-        lifecycleCommands: { execute: ['/dt/probe.sh'] },
-        rawDocument: {},
+        rawDocuments: [],
       };
       createdExecIds.push({
         executionId: execId2,

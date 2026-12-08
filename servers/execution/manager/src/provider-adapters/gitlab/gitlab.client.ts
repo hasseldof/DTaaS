@@ -13,6 +13,11 @@ export interface GitLabVariableInput {
   readonly variable_type?: 'env_var' | 'file';
 }
 
+export interface GitLabProjectResponse {
+  readonly id?: number;
+  readonly default_branch?: string;
+}
+
 export interface GitLabPipelineResponse {
   readonly id: number;
   readonly project_id?: number;
@@ -21,13 +26,6 @@ export interface GitLabPipelineResponse {
   readonly web_url?: string;
   readonly created_at?: string;
   readonly updated_at?: string;
-}
-
-export interface GitLabBridgeResponse {
-  readonly id: number;
-  readonly name: string;
-  readonly status: string;
-  readonly downstream_pipeline?: GitLabPipelineResponse | null;
 }
 
 export interface GitLabJobResponse {
@@ -77,7 +75,7 @@ export interface IGitLabClient {
     conn: GitLabConnection,
     project: string,
     signal?: AbortSignal,
-  ): Promise<void>;
+  ): Promise<GitLabProjectResponse>;
   triggerPipeline(
     conn: GitLabConnection,
     project: string,
@@ -98,12 +96,6 @@ export interface IGitLabClient {
     pipelineId: number,
     signal?: AbortSignal,
   ): Promise<GitLabPipelineResponse>;
-  listBridges(
-    conn: GitLabConnection,
-    project: string,
-    pipelineId: number,
-    signal?: AbortSignal,
-  ): Promise<GitLabBridgeResponse[]>;
   listJobs(
     conn: GitLabConnection,
     project: string,
@@ -139,8 +131,8 @@ export default class GitLabClient implements IGitLabClient {
     conn: GitLabConnection,
     project: string,
     signal?: AbortSignal,
-  ): Promise<void> {
-    await this.requestJson<unknown>(
+  ): Promise<GitLabProjectResponse> {
+    return this.requestJson<GitLabProjectResponse>(
       conn,
       `/api/v4/projects/${encodeURIComponent(project)}`,
       { method: 'GET' },
@@ -225,20 +217,6 @@ export default class GitLabClient implements IGitLabClient {
     return this.requestJson<GitLabPipelineResponse>(
       conn,
       `/api/v4/projects/${encodeURIComponent(project)}/pipelines/${pipelineId}`,
-      { method: 'GET' },
-      signal,
-    );
-  }
-
-  async listBridges(
-    conn: GitLabConnection,
-    project: string,
-    pipelineId: number,
-    signal?: AbortSignal,
-  ): Promise<GitLabBridgeResponse[]> {
-    return this.requestJson<GitLabBridgeResponse[]>(
-      conn,
-      `/api/v4/projects/${encodeURIComponent(project)}/pipelines/${pipelineId}/bridges`,
       { method: 'GET' },
       signal,
     );

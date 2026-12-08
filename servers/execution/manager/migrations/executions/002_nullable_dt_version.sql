@@ -1,0 +1,2 @@
+ALTER TABLE execution
+  ALTER COLUMN dt_version DROP NOT NULL;

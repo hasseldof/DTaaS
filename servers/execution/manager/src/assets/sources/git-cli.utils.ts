@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process';
-import { mkdir, rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { AppError, describeError } from '../../common/errors/app.error.js';
 import type { SecretPayload } from '../../credentials/index.js';
@@ -16,7 +15,9 @@ export type GitExecFn = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export interface GitCheckoutOptions {
-  readonly ref?: string;
+  readonly branch?: string;
+  readonly tag?: string;
+  readonly commit?: string;
   readonly sparseSubpaths?: readonly string[];
   readonly credential?: SecretPayload;
   readonly timeoutMs: number;
@@ -41,8 +42,32 @@ export function assertHttpsGitUrl(rawUrl: string): void {
   }
 }
 
-export function isFullCommitSha(ref?: string): boolean {
-  return ref !== undefined && FULL_SHA_REGEX.test(ref);
+export function resolveGitRefspec(options: {
+  readonly branch?: string;
+  readonly tag?: string;
+  readonly commit?: string;
+}): string {
+  const selectors = [options.branch, options.tag, options.commit].filter(
+    (v) => v !== undefined,
+  );
+  if (selectors.length > 1) {
+    throw new AppError(
+      'bad_request',
+      'At most one of branch, tag, or commit may be specified for a Git source',
+    );
+  }
+  if (options.branch) return `refs/heads/${options.branch}`;
+  if (options.tag) return `refs/tags/${options.tag}`;
+  if (options.commit) {
+    if (!FULL_SHA_REGEX.test(options.commit)) {
+      throw new AppError(
+        'bad_request',
+        `Invalid Git commit SHA "${options.commit}"`,
+      );
+    }
+    return options.commit;
+  }
+  return 'HEAD';
 }
 
 function buildBasicAuthPair(credential?: SecretPayload): string | undefined {
@@ -114,20 +139,6 @@ export function parseExecutablePaths(lsFilesOutput: string): Set<string> {
   return executables;
 }
 
-function buildCloneArgs(
-  repoUrl: string,
-  ref: string | undefined,
-  destDir: string,
-  options: { partial?: boolean; noCheckout?: boolean } = {},
-): string[] {
-  const args = ['clone', '--depth', '1'];
-  if (options.partial) args.push('--filter=blob:none');
-  if (options.noCheckout) args.push('--no-checkout');
-  if (ref) args.push('--branch', ref);
-  args.push('--', repoUrl, destDir);
-  return args;
-}
-
 function buildSparsePatterns(subpaths: readonly string[]): string[] {
   const patterns: string[] = [];
   for (const subpath of subpaths) {
@@ -152,90 +163,6 @@ async function configureSparseCheckout(
   );
 }
 
-async function checkoutByCommitSha(
-  runGit: GitExecFn,
-  repoUrl: string,
-  destDir: string,
-  sha: string,
-  sparseSubpaths: readonly string[] | undefined,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-): Promise<void> {
-  await runGit(['init', destDir], env, signal);
-  await runGit(
-    ['-C', destDir, 'remote', 'add', 'origin', '--', repoUrl],
-    env,
-    signal,
-  );
-  if (sparseSubpaths && sparseSubpaths.length > 0) {
-    try {
-      await runGit(
-        [
-          '-C',
-          destDir,
-          'fetch',
-          '--depth',
-          '1',
-          '--filter=blob:none',
-          'origin',
-          sha,
-        ],
-        env,
-        signal,
-      );
-    } catch {
-      await runGit(
-        ['-C', destDir, 'fetch', '--depth', '1', 'origin', sha],
-        env,
-        signal,
-      );
-    }
-    await configureSparseCheckout(runGit, destDir, sparseSubpaths, env, signal);
-  } else {
-    await runGit(
-      ['-C', destDir, 'fetch', '--depth', '1', 'origin', sha],
-      env,
-      signal,
-    );
-  }
-  await runGit(['-C', destDir, 'checkout', 'FETCH_HEAD'], env, signal);
-}
-
-async function checkoutByBranchOrTag(
-  runGit: GitExecFn,
-  repoUrl: string,
-  destDir: string,
-  ref: string | undefined,
-  sparseSubpaths: readonly string[] | undefined,
-  env: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!sparseSubpaths || sparseSubpaths.length === 0) {
-    await runGit(buildCloneArgs(repoUrl, ref, destDir), env, signal);
-    return;
-  }
-  try {
-    await runGit(
-      buildCloneArgs(repoUrl, ref, destDir, {
-        partial: true,
-        noCheckout: true,
-      }),
-      env,
-      signal,
-    );
-  } catch {
-    await rm(destDir, { recursive: true, force: true });
-    await mkdir(destDir, { recursive: true });
-    await runGit(
-      buildCloneArgs(repoUrl, ref, destDir, { noCheckout: true }),
-      env,
-      signal,
-    );
-  }
-  await configureSparseCheckout(runGit, destDir, sparseSubpaths, env, signal);
-  await runGit(['-C', destDir, 'checkout'], env, signal);
-}
-
 export async function checkoutGitRepo(
   runGit: GitExecFn,
   repoUrl: string,
@@ -243,29 +170,61 @@ export async function checkoutGitRepo(
   options: GitCheckoutOptions,
 ): Promise<ReadonlySet<string>> {
   assertHttpsGitUrl(repoUrl);
+  const refspec = resolveGitRefspec(options);
   const env = buildGitAuthEnv(options.credential);
   try {
-    if (isFullCommitSha(options.ref)) {
-      await checkoutByCommitSha(
+    await runGit(['init', destDir], env, options.signal);
+    await runGit(
+      ['-C', destDir, 'remote', 'add', 'origin', '--', repoUrl],
+      env,
+      options.signal,
+    );
+
+    const hasSparse =
+      options.sparseSubpaths !== undefined && options.sparseSubpaths.length > 0;
+    if (hasSparse) {
+      try {
+        await runGit(
+          [
+            '-C',
+            destDir,
+            'fetch',
+            '--depth',
+            '1',
+            '--filter=blob:none',
+            'origin',
+            refspec,
+          ],
+          env,
+          options.signal,
+        );
+      } catch {
+        await runGit(
+          ['-C', destDir, 'fetch', '--depth', '1', 'origin', refspec],
+          env,
+          options.signal,
+        );
+      }
+      await configureSparseCheckout(
         runGit,
-        repoUrl,
         destDir,
-        options.ref as string,
-        options.sparseSubpaths,
+        options.sparseSubpaths!,
         env,
         options.signal,
       );
     } else {
-      await checkoutByBranchOrTag(
-        runGit,
-        repoUrl,
-        destDir,
-        options.ref,
-        options.sparseSubpaths,
+      await runGit(
+        ['-C', destDir, 'fetch', '--depth', '1', 'origin', refspec],
         env,
         options.signal,
       );
     }
+
+    await runGit(
+      ['-C', destDir, 'checkout', 'FETCH_HEAD'],
+      env,
+      options.signal,
+    );
     const lsResult = await runGit(
       ['-C', destDir, 'ls-files', '-s', '-z'],
       env,

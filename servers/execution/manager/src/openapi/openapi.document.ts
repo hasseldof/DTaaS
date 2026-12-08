@@ -44,7 +44,7 @@ function buildResponseSchemas(): Record<string, unknown> {
     properties: {
       id: { type: 'string', format: 'uuid' },
       dtId: { type: 'string' },
-      dtVersion: { type: 'string' },
+      dtVersion: { type: ['string', 'null'] },
       status: {
         type: 'string',
         enum: [

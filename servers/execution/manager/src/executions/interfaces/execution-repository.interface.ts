@@ -39,7 +39,7 @@ export interface DueObservation {
 export interface InsertExecutionInput {
   readonly id: string;
   readonly dtId: string;
-  readonly dtVersion: string;
+  readonly dtVersion: string | null;
   readonly ownerType: OwnerType;
   readonly ownerId: string;
   readonly dtConfig: NormalizedDtConfig;

@@ -52,20 +52,15 @@ export default class ExecutionsController {
     @Body() rawBody: unknown,
     @Res({ passthrough: true }) res: ResponseLike,
   ): Promise<ExecutionSummaryDto> {
-    if (
-      typeof rawBody !== 'string' &&
-      (typeof rawBody !== 'object' ||
-        rawBody === null ||
-        Array.isArray(rawBody))
-    ) {
+    if (typeof rawBody !== 'string' && !Array.isArray(rawBody)) {
       throw new AppError(
         'bad_request',
-        'Request body must be a DT configuration YAML string or JSON object',
+        'Request body must be a multi-document YAML stream or JSON array of DT configuration documents',
       );
     }
     const created = await this.executionsService.requestStart(
       caller,
-      rawBody as string | Record<string, unknown>,
+      rawBody as string | readonly unknown[],
     );
     const prefix = this.config.getServer().routePrefix;
     const base = prefix ? `/${prefix}` : '';

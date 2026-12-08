@@ -1,6 +1,6 @@
 import type { Readable } from 'node:stream';
 import type { SecretPayload } from '../../credentials/index.js';
-import type { StagedArtifact } from '../../dt-configuration/index.js';
+import type { StagedAsset } from '../../dt-configuration/index.js';
 
 export type ArchiveDeliverer = (archive: Readable) => Promise<void>;
 
@@ -19,7 +19,7 @@ export interface AssetStagingOptions {
 
 export interface IAssetStager {
   stageAll(
-    artifacts: readonly StagedArtifact[],
+    artifacts: readonly StagedAsset[],
     credentials: Readonly<Record<string, SecretPayload>>,
     deliver: ArchiveDeliverer,
     options?: AssetStagingOptions,

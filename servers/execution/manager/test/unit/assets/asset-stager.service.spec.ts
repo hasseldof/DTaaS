@@ -8,7 +8,7 @@ import GitAssetSource from '../../../src/assets/sources/git-asset.source.js';
 import type { GitExecFn } from '../../../src/assets/sources/git-cli.utils.js';
 import InlineAssetSource from '../../../src/assets/sources/inline-asset.source.js';
 import type { IConfig } from '../../../src/config/config.interface.js';
-import type { StagedArtifact } from '../../../src/dt-configuration/index.js';
+import type { StagedAsset } from '../../../src/dt-configuration/index.js';
 
 function makeConfig(maxFiles = 50, maxTotalBytes = 1024 * 1024): IConfig {
   return {
@@ -44,8 +44,8 @@ describe('AssetStagerService', () => {
   it('streams mixed git and inline artifacts in declaration order and always disposes batches', async () => {
     const config = makeConfig();
     const fakeGit: GitExecFn = async (args) => {
-      if (args[0] === 'clone') {
-        const dest = args[args.length - 1];
+      if (args[0] === 'init') {
+        const dest = args[1];
         mkdirSync(dest, { recursive: true });
         writeFileSync(path.join(dest, 'main.py'), 'print("hello")\n');
       }
@@ -80,29 +80,32 @@ describe('AssetStagerService', () => {
       inlineSource,
     ]);
 
-    const artifacts: StagedArtifact[] = [
+    const artifacts: StagedAsset[] = [
       {
         name: 'repo-code',
-        assetType: 'dt',
-        mountPath: '/dt',
-        source: { kind: 'git', uri: 'https://gitlab.example.org/dt.git' },
-        credentialRef: { scope: 'user', name: 'my-git' },
+        mode: 'stage',
+        targetPath: '/dt',
+        source: {
+          type: 'git',
+          uri: 'https://gitlab.example.org/dt.git',
+          credentialRef: { scope: 'user', name: 'my-git' },
+        },
       },
       {
         name: 'overlay',
-        assetType: 'tool',
-        mountPath: '/dt/bin',
+        mode: 'stage',
+        targetPath: '/dt/bin',
         source: {
-          kind: 'inline',
+          type: 'inline',
           files: { 'save.sh': '#!/bin/sh\necho save\n' },
         },
       },
       {
         name: 'extra-cfg',
-        assetType: 'data',
-        mountPath: '/dt/cfg',
+        mode: 'stage',
+        targetPath: '/dt/cfg',
         source: {
-          kind: 'inline',
+          type: 'inline',
           files: { 'params.json': '{"a":1}' },
         },
       },
@@ -138,18 +141,18 @@ describe('AssetStagerService', () => {
   it('enforces cumulative file budget across multiple artifacts', async () => {
     const config = makeConfig(2, 1024);
     const stager = new AssetStagerService(config, [new InlineAssetSource()]);
-    const artifacts: StagedArtifact[] = [
+    const artifacts: StagedAsset[] = [
       {
         name: 'first',
-        assetType: 'dt',
-        mountPath: '/dt',
-        source: { kind: 'inline', files: { 'a.txt': '1', 'b.txt': '2' } },
+        mode: 'stage',
+        targetPath: '/dt',
+        source: { type: 'inline', files: { 'a.txt': '1', 'b.txt': '2' } },
       },
       {
         name: 'second',
-        assetType: 'data',
-        mountPath: '/dt/data',
-        source: { kind: 'inline', files: { 'c.txt': '3' } },
+        mode: 'stage',
+        targetPath: '/dt/data',
+        source: { type: 'inline', files: { 'c.txt': '3' } },
       },
     ];
 

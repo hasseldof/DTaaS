@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ASSETS_STAGER, type IAssetStager } from '../../assets/index.js';
 import { describeError } from '../../common/errors/app.error.js';
+import { getStagedAssets } from '../../dt-configuration/index.js';
 import type { DockerProviderConfig } from '../../provider-registry/index.js';
 import type { IComputeProviderAdapter } from '../interfaces/compute-provider-adapter.interface.js';
 import { DOCKER_CLIENT_FACTORY } from '../provider-adapters.tokens.js';
@@ -21,7 +22,7 @@ import type {
 import {
   buildRuntimeConfigBundle,
   collectLifecycleExecutablePaths,
-  needsDockerRuntimeBundle,
+  hasRuntimeConfigData,
 } from '../runtime-config.builder.js';
 import {
   getDockerStatusCode,
@@ -132,7 +133,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
     }
 
     const client = this.clientFactory.createClient(dockerCfg, providerCred);
-    const runtimeImage = ctx.config.compute.runtimeImage ?? '';
+    const runtimeImage = ctx.config.infrastructure.image;
 
     try {
       await client.ping(ctx.signal);
@@ -199,14 +200,15 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
       const container = await client.createContainer(containerOpts);
       const { uid, gid } = parseNonRootUser(dockerCfg.defaultUser);
 
-      if (ctx.config.stagedArtifacts.length > 0) {
+      const stagedAssets = getStagedAssets(ctx.config);
+      if (stagedAssets.length > 0) {
         const workingDir = resolveWorkingDir(ctx.config);
         const lifecyclePaths = collectLifecycleExecutablePaths(
           ctx.config,
           workingDir,
         );
         await this.assetStager.stageAll(
-          ctx.config.stagedArtifacts,
+          stagedAssets,
           ctx.secrets,
           (archive) => container.putArchive(archive, '/'),
           {
@@ -220,7 +222,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
 
       await container.start();
 
-      if (needsDockerRuntimeBundle(ctx.config)) {
+      if (hasRuntimeConfigData(ctx.config)) {
         await this.deliverRuntimeBundle(container, ctx, uid, gid);
       }
 
@@ -329,7 +331,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
       let endReason: ObservedEndReason;
       if (inspect.State.OOMKilled) {
         endReason = 'out_of_memory';
-      } else if (ctx.config.compute.mode === 'CONTINUOUS') {
+      } else if (ctx.config.manifest.mode === 'continuous') {
         endReason = 'continuous_ended';
       } else {
         endReason = exitCode === 0 ? 'exited' : 'exited_nonzero';
@@ -579,7 +581,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
       await ctx.markAttemptedMutation();
       await this.ensureResourceRecorded(ctx, 'DOCKER_NETWORK', netOpts.Name);
       await this.ensureResourceRecorded(ctx, 'DOCKER_CONTAINER', containerName);
-      if (needsDockerRuntimeBundle(ctx.config)) {
+      if (hasRuntimeConfigData(ctx.config)) {
         const ready = await hasReadyMarker(container, ctx.signal);
         if (!ready) {
           const dockerCfg = ctx.snapshot.config as DockerProviderConfig;
@@ -656,8 +658,6 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
 
 function buildRuntimeBundle(ctx: ProviderStartContext): string {
   return JSON.stringify(
-    buildRuntimeConfigBundle(ctx.executionId, ctx.config, ctx.secrets, {
-      includeStagedAssets: false,
-    }),
+    buildRuntimeConfigBundle(ctx.executionId, ctx.config, ctx.secrets),
   );
 }

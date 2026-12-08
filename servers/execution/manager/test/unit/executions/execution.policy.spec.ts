@@ -40,28 +40,30 @@ function makeView(
     ownerType: 'user',
     ownerId: 'alice',
     dtConfig: {
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-1', version: '1.0.0' },
-      stagedArtifacts: [],
-      runtimeConnections: [],
-      runtimeParameters: {},
-      compute: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.20',
-        timeouts: {
-          stagingTimeoutSec: 60,
-          maxRuntimeSec: 300,
-          saveTimeoutSec: 30,
-          terminateTimeoutSec: 30,
+      manifest: {
+        id: 'dt-1',
+        version: '1.0.0',
+        mode: 'one_off',
+        workingDir: '/dt',
+        lifecycle: {
+          execute: ['run.sh'],
+          save: ['save.sh'],
+          terminate: ['term.sh'],
         },
       },
-      lifecycleCommands: {
-        execute: ['run.sh'],
-        save: ['save.sh'],
-        terminate: ['term.sh'],
+      assets: [],
+      infrastructure: {
+        image: 'alpine:3.20',
+        timeouts: {
+          stagingSec: 60,
+          maxRuntimeSec: 300,
+          saveSec: 30,
+          terminateSec: 30,
+        },
       },
-      rawDocument: {},
+      externalServices: [],
+      physicalTwins: [],
+      rawDocuments: [],
     },
     computeProviderId: 'cp-1',
     computeProviderKind: 'docker',
@@ -69,6 +71,7 @@ function makeView(
       computeProviderId: 'cp-1',
       name: 'local-docker',
       providerKind: 'docker',
+      maxJobDurationSec: 0,
       config: { url: 'http://docker:2375' },
       capabilities: {},
     },
@@ -626,6 +629,67 @@ describe('ExecutionPolicy.decide() transition matrix', () => {
     );
     expect(gone.status).toBe('failed');
     expect(gone.outcome?.reason).toBe('environment_gone');
+  });
+
+  it('enforces the tighter positive bound between dt.maxRuntimeSec and provider.maxJobDurationSec', () => {
+    // Provider cap (120s) tighter than omitted dt maxRuntimeSec -> terminates at 120s
+    const baseView = makeView();
+    const providerCapped = decide(
+      makeView(
+        {
+          status: 'running',
+          startedRunningAt: tPlus(10),
+          dtConfig: {
+            ...baseView.execution.dtConfig,
+            infrastructure: {
+              ...baseView.execution.dtConfig.infrastructure,
+              timeouts: { stagingSec: 60, saveSec: 30, terminateSec: 30 },
+            },
+          },
+          computeProviderSnapshot: {
+            ...baseView.execution.computeProviderSnapshot,
+            maxJobDurationSec: 120,
+          },
+        },
+        [makeAction({ finishedAt: tPlus(10) })],
+        [],
+        {
+          isReachable: true,
+          lastObservedAt: tPlus(129),
+          observedStatus: 'running',
+        },
+        tPlus(130),
+      ),
+      makePolicy(),
+    );
+    expect(providerCapped.status).toBe('terminating');
+    expect(providerCapped.stopCause?.reason).toBe('platform_time_limit');
+    expect(providerCapped.stopCause?.detail).toContain('120s');
+
+    // DT cap (300s) looser than provider cap (120s) -> provider cap (120s) wins
+    const bothSet = decide(
+      makeView(
+        {
+          status: 'running',
+          startedRunningAt: tPlus(10),
+          computeProviderSnapshot: {
+            ...baseView.execution.computeProviderSnapshot,
+            maxJobDurationSec: 120,
+          },
+        },
+        [makeAction({ finishedAt: tPlus(10) })],
+        [],
+        {
+          isReachable: true,
+          lastObservedAt: tPlus(129),
+          observedStatus: 'running',
+        },
+        tPlus(130),
+      ),
+      makePolicy(),
+    );
+    expect(bothSet.status).toBe('terminating');
+    expect(bothSet.stopCause?.detail).toContain('120s');
   });
 
   it('schedules nextPassAt on abort pass, orders maxRuntimeSec before save, normalizes Row 8/10 reasons, and pauses release while unreachable', () => {

@@ -3,7 +3,10 @@ export {
   createComputeProviderDtoSchema,
   updateComputeProviderDtoSchema,
 } from './dto/compute-providers.dto.js';
-export type { IComputeProviderRegistry } from './interfaces/compute-provider-registry.interface.js';
+export type {
+  IComputeProviderRegistry,
+  PlacementRequest,
+} from './interfaces/compute-provider-registry.interface.js';
 export type {
   IComputeProviderRepository,
   InsertComputeProviderInput,

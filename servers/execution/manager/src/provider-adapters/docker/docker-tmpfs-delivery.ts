@@ -20,7 +20,7 @@ export function buildRuntimeBundleTar(
     const payload = Buffer.from(bundleJson, 'utf8');
     pack.entry(
       {
-        name: 'connections.json',
+        name: 'runtime-config.json',
         mode: 0o600,
         uid,
         gid,

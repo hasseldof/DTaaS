@@ -1,5 +1,6 @@
 import {
   buildDtConfig,
+  type DtConfigPayload,
   type DtFixtureOptions,
 } from '../fixtures/dt-fixtures.js';
 import {
@@ -78,21 +79,7 @@ export function buildFixtureForProvider(
   dtName: string,
   providerName?: string,
   overrides: Partial<DtFixtureOptions> = {},
-): Record<string, unknown> {
-  if (providerName === 'gitlab-ci') {
-    const gl = requireLiveGitLabEnv();
-    return buildDtConfig('at-gitlab-oneoff', {
-      stubBaseUrl: world.getStubBaseUrl(),
-      providerName: 'gitlab-ci',
-      gitlabDtName:
-        dtName === 'at-oneoff-failing' ? 'at-oneoff-failing' : dtName,
-      gitlabBranch: gl.branch,
-      gitlabRunnerTag: gl.runnerTag,
-      withConnections: dtName !== 'at-oneoff-offline',
-      ...overrides,
-    });
-  }
-
+): DtConfigPayload {
   const useCreds =
     overrides.withConnections !== false && dtName === 'at-oneoff';
   const resolvedDataCred =
@@ -118,7 +105,7 @@ export function buildFixtureForProvider(
 export async function submitExecutionConfig(
   world: AcceptanceWorld,
   username: string,
-  dtConfig: Record<string, unknown>,
+  dtConfig: DtConfigPayload,
 ): Promise<string> {
   const res = await world.requestAs(
     username,

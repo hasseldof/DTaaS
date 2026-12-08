@@ -4,6 +4,7 @@ import type {
   ExecutionDetailsDto,
   ExecutionSummaryDto,
 } from '../../../src/executions/index.js';
+import type { DtConfigPayload } from '../fixtures/dt-fixtures.js';
 import {
   assertNoExecutionResourcesLeft,
   buildFixtureForProvider,
@@ -291,10 +292,12 @@ When(
       'beforeCount',
       String((before.json as unknown[]).length),
     );
-    await this.requestAs(username, 'POST', '/me/executions', {
-      schemaVersion: '99.9-invalid',
-      metadata: {},
-    });
+    await this.requestAs(username, 'POST', '/me/executions', [
+      {
+        schema: 'dtaas/dt/manifest/v99',
+        id: '',
+      },
+    ]);
   },
 );
 
@@ -427,8 +430,11 @@ Given(
     const cfg = buildFixtureForProvider(this, 'at-oneoff-offline', provider, {
       withConnections: false,
     });
-    (cfg.infrastructure as Record<string, unknown>).runtimeImage =
-      'alpine:does-not-exist-dtaas-999999';
+    const infra = cfg.find(
+      (part) => part.schema === 'dtaas/dt/infrastructure/v1alpha1',
+    );
+    assert.ok(infra);
+    infra.image = 'alpine:does-not-exist-dtaas-999999';
     this.executionsByKey.set('pendingFailureConfig', JSON.stringify(cfg));
   },
 );
@@ -453,16 +459,40 @@ Given(
 
 Given(
   'a valid execution request where {string} on {string}',
-  function (this: AcceptanceWorld, condition: string, providerLabel: string) {
+  async function (
+    this: AcceptanceWorld,
+    condition: string,
+    providerLabel: string,
+  ) {
     const provider = this.resolveProviderName(providerLabel);
     if (condition.includes('GitLab ref does not exist')) {
-      const cfg = buildFixtureForProvider(this, 'at-oneoff', provider, {
-        gitlabBranch: 'nonexistent-ref-dtaas-999999',
+      const gl = requireLiveGitLabEnv();
+      const credId = this.credentialsByUserAndName.get('alice:gitlab-ci-token');
+      assert.ok(credId, 'gitlab-ci-token credential must be registered');
+      await this.createProvider('alice', {
+        name: 'gitlab-ci-bad-ref',
+        providerKind: 'gitlab',
+        isContinuousSupported: false,
+        maxJobDurationSec: 3600,
+        priority: 1,
+        config: {
+          url: gl.url,
+          project: gl.project,
+          branch: 'nonexistent-ref-dtaas-999999',
+          runnerTag: gl.runnerTag,
+        },
+        credentialMetadataId: credId,
       });
+      const cfg = buildFixtureForProvider(
+        this,
+        'at-oneoff-offline',
+        'gitlab-ci-bad-ref',
+        { withConnections: false },
+      );
       this.executionsByKey.set('pendingFailureConfig', JSON.stringify(cfg));
       return;
     }
-    throw new Error(`Unhandled failure condition: ${condition}`);
+    throw new Error(`Unhandled failure condition: ${condition} (${provider})`);
   },
 );
 
@@ -474,7 +504,7 @@ When(
     await submitExecutionConfig(
       this,
       username,
-      JSON.parse(raw) as Record<string, unknown>,
+      JSON.parse(raw) as DtConfigPayload,
     );
   },
 );
@@ -551,8 +581,12 @@ When(
     const cfg = buildFixtureForProvider(this, 'at-oneoff-offline', undefined, {
       withConnections: false,
     });
-    (cfg.infrastructure as Record<string, unknown>).resources = { gpuCount: 1 };
-    delete (cfg.infrastructure as Record<string, unknown>).computeProvider;
+    const infra = cfg.find(
+      (part) => part.schema === 'dtaas/dt/infrastructure/v1alpha1',
+    );
+    assert.ok(infra);
+    infra.resources = { gpuCount: 1 };
+    delete infra.provider;
     await submitExecutionConfig(this, username, cfg);
   },
 );
@@ -862,7 +896,11 @@ Given(
     const provider = await ensureProviderReady(this, username, providerLabel);
     this.selectedProviderName = provider;
     const dtName =
-      expectedStatus === 'completed' ? 'at-oneoff-offline' : 'at-continuous';
+      expectedStatus === 'completed'
+        ? 'at-oneoff-offline'
+        : provider === 'gitlab-ci'
+          ? 'at-oneoff-slow'
+          : 'at-continuous';
     const cfg = buildFixtureForProvider(this, dtName, provider, {
       withConnections: false,
     });
@@ -1287,7 +1325,9 @@ Given(
   ) {
     const provider = await ensureProviderReady(this, username, providerLabel);
     this.selectedProviderName = provider;
-    const cfg = buildFixtureForProvider(this, 'at-continuous', provider, {
+    const dtName =
+      provider === 'gitlab-ci' ? 'at-oneoff-slow' : 'at-continuous';
+    const cfg = buildFixtureForProvider(this, dtName, provider, {
       withConnections: false,
     });
     const res = await this.requestAs(username, 'POST', '/me/executions', cfg);

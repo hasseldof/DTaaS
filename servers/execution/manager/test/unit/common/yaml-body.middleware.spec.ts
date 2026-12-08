@@ -58,11 +58,14 @@ describe('yamlBodyMiddleware', () => {
       nextCalled = true;
     });
 
-    req.emit('data', Buffer.from('schemaVersion: "0.1-alpha"\n', 'utf8'));
+    req.emit(
+      'data',
+      Buffer.from('schema: dtaas/dt/manifest/v1alpha1\n', 'utf8'),
+    );
     req.emit('end');
 
     expect(nextCalled).toBe(true);
-    expect(req.body).toBe('schemaVersion: "0.1-alpha"\n');
+    expect(req.body).toBe('schema: dtaas/dt/manifest/v1alpha1\n');
   });
 
   it('rejects payloads over 1 MiB with RFC 9457 413 Problem Details', () => {

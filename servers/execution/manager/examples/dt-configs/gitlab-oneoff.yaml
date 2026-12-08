@@ -1,40 +1,35 @@
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: gitlab-oneoff
-  version: "1.0.0"
-
-assets:
-  parameters:
-    simulationStep: 0.1
-    durationSec: 10
-  items:
-    - name: baseline-data
-      assetType: data
-      mode: link
-      alias: baseline-series
-      store:
-        type: http
-        uri: https://data.example.org/datasets/baseline
-
-infrastructure:
-  platform: GITLAB_CI
-  computeProvider:
-    scope: user
-    name: alice-gitlab
-  os: linux
-  arch: amd64
-  mode: ONE_OFF
-  timeouts:
-    maxRuntimeSec: 300
-  options:
-    dtName: mass-spring-damper
-    ref: main
-    runnerTag: docker
-
-externalServices:
-  - alias: metrics-sink
-    serviceType: custom
-    endpoint: https://metrics.example.org/ingest
-    credentialRef:
-      scope: user
-      name: metrics-token
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: mass-spring-damper
+version: "1.0.0"
+mode: one_off
+workingDir: /dt
+lifecycle:
+  execute: ["./lifecycle/execute"]
+parameters:
+  simulationStep: 0.1
+  durationSec: 10
+---
+schema: dtaas/dt/asset/v1alpha1
+name: baseline-series
+mode: link
+source:
+  type: http
+  uri: https://data.example.org/datasets/baseline
+---
+schema: dtaas/dt/external-service/v1alpha1
+name: metrics-sink
+endpoint: https://metrics.example.org/ingest
+credentialRef:
+  scope: user
+  name: metrics-token
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: user
+  name: alice-gitlab
+image: alpine:3.21
+os: linux
+arch: amd64
+timeouts:
+  maxRuntimeSec: 300

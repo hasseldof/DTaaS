@@ -50,7 +50,7 @@ async function extractBuffer(buf: Buffer): Promise<
 }
 
 describe('docker-tmpfs-delivery', () => {
-  it('builds a self-terminating tar with 0600 connections.json and .ready owned by container uid:gid', async () => {
+  it('builds a self-terminating tar with 0600 runtime-config.json and .ready owned by container uid:gid', async () => {
     const json = JSON.stringify({
       executionId: 'exec-1',
       parameters: { x: 1 },
@@ -65,7 +65,7 @@ describe('docker-tmpfs-delivery', () => {
     const entries = await extractBuffer(buf);
     expect(entries).toEqual([
       {
-        name: 'connections.json',
+        name: 'runtime-config.json',
         mode: 0o600,
         uid: 1002,
         gid: 1003,

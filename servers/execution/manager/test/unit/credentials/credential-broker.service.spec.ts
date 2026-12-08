@@ -93,30 +93,30 @@ describe('CredentialBrokerService & OrphanGrantReaper', () => {
 
   it('creates execution grants and resolves only requested binding keys (NF9)', async () => {
     const cfg = interpreter.interpret(`
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: dt-1
-assets:
-  lifecycle:
-    execute: ["/bin/sh", "/dt/run.sh"]
-  items:
-    - name: dt-files
-      assetType: dt
-      mode: stage
-      mountPath: /dt
-      store:
-        type: git
-        uri: https://GitLab.Example.ORG:443/alice/dt.git
-      credentialRef: { scope: user, name: alice-git }
-infrastructure:
-  platform: DOCKER
-  mode: ONE_OFF
-  runtimeImage: alpine:3.21
-externalServices:
-  - alias: tsdb
-    serviceType: influxdb
-    endpoint: https://influx.example.org:8086
-    credentialRef: { scope: user, name: alice-influx }
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: dt-1
+mode: one_off
+workingDir: /dt
+lifecycle:
+  execute: ["/bin/sh", "/dt/run.sh"]
+---
+schema: dtaas/dt/asset/v1alpha1
+name: dt-files
+mode: stage
+targetPath: /dt
+source:
+  type: git
+  uri: https://GitLab.Example.ORG:443/alice/dt.git
+  credentialRef: { scope: user, name: alice-git }
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+image: alpine:3.21
+---
+schema: dtaas/dt/external-service/v1alpha1
+name: tsdb
+endpoint: https://influx.example.org:8086
+credentialRef: { scope: user, name: alice-influx }
 `);
 
     const summary = await broker.createGrant('exec-100', alice, cfg, {
@@ -150,24 +150,24 @@ externalServices:
   });
 
   it('blocks binding compute_provider credentials in DT YAML (NF9) and rejects mismatched hosts', async () => {
-    const directCpRefCfg = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-bad' },
-      assets: { lifecycle: { execute: ['echo', 'ok'] } },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
+    const directCpRefCfg = interpreter.interpret([
+      {
+        schema: 'dtaas/dt/manifest/v1alpha1',
+        id: 'dt-bad',
+        mode: 'one_off',
+        lifecycle: { execute: ['echo', 'ok'] },
       },
-      externalServices: [
-        {
-          alias: 'sneaky',
-          serviceType: 'custom',
-          endpoint: 'https://x.example.org',
-          credentialRef: { scope: 'user', name: 'alice-docker-cert' },
-        },
-      ],
-    });
+      {
+        schema: 'dtaas/dt/infrastructure/v1alpha1',
+        image: 'alpine:3.21',
+      },
+      {
+        schema: 'dtaas/dt/external-service/v1alpha1',
+        name: 'sneaky',
+        endpoint: 'https://x.example.org',
+        credentialRef: { scope: 'user', name: 'alice-docker-cert' },
+      },
+    ]);
 
     await expect(
       broker.createGrant('exec-bad-1', alice, directCpRefCfg, {
@@ -178,28 +178,29 @@ externalServices:
       }),
     ).rejects.toMatchObject({ status: 403 });
 
-    const wrongHostCfg = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-wrong-host' },
-      assets: {
+    const wrongHostCfg = interpreter.interpret([
+      {
+        schema: 'dtaas/dt/manifest/v1alpha1',
+        id: 'dt-wrong-host',
+        mode: 'one_off',
         lifecycle: { execute: ['echo', 'ok'] },
-        items: [
-          {
-            name: 'dt',
-            assetType: 'dt',
-            mode: 'stage',
-            mountPath: '/dt',
-            store: { type: 'git', uri: 'https://github.com/org/repo.git' },
-            credentialRef: { scope: 'user', name: 'alice-git' },
-          },
-        ],
       },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
+      {
+        schema: 'dtaas/dt/asset/v1alpha1',
+        name: 'dt',
+        mode: 'stage',
+        targetPath: '/dt',
+        source: {
+          type: 'git',
+          uri: 'https://github.com/org/repo.git',
+          credentialRef: { scope: 'user', name: 'alice-git' },
+        },
       },
-    });
+      {
+        schema: 'dtaas/dt/infrastructure/v1alpha1',
+        image: 'alpine:3.21',
+      },
+    ]);
 
     await expect(
       broker.createGrant('exec-bad-2', alice, wrongHostCfg, {
@@ -212,16 +213,18 @@ externalServices:
   });
 
   it('propagates SecretStoreUnavailableError (NF17) and maps missing/revoked grants to CredentialUnavailableError', async () => {
-    const cfg = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-ok' },
-      assets: { lifecycle: { execute: ['echo', 'ok'] } },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
+    const cfg = interpreter.interpret([
+      {
+        schema: 'dtaas/dt/manifest/v1alpha1',
+        id: 'dt-ok',
+        mode: 'one_off',
+        lifecycle: { execute: ['echo', 'ok'] },
       },
-    });
+      {
+        schema: 'dtaas/dt/infrastructure/v1alpha1',
+        image: 'alpine:3.21',
+      },
+    ]);
 
     await broker.createGrant('exec-err', alice, cfg, {
       computeProviderId: 'cp-1',
@@ -250,16 +253,18 @@ externalServices:
   });
 
   it('reaps aged orphaned grants without corresponding execution rows', async () => {
-    const cfg = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-orphan' },
-      assets: { lifecycle: { execute: ['echo'] } },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
+    const cfg = interpreter.interpret([
+      {
+        schema: 'dtaas/dt/manifest/v1alpha1',
+        id: 'dt-orphan',
+        mode: 'one_off',
+        lifecycle: { execute: ['echo'] },
       },
-    });
+      {
+        schema: 'dtaas/dt/infrastructure/v1alpha1',
+        image: 'alpine:3.21',
+      },
+    ]);
 
     await broker.createGrant('exec-orphan', alice, cfg, {
       computeProviderId: 'cp-1',

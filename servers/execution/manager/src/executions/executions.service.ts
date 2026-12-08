@@ -54,7 +54,7 @@ export default class ExecutionsService {
 
   async requestStart(
     caller: CallerIdentity,
-    rawConfig: string | Readonly<Record<string, unknown>>,
+    rawConfig: string | readonly unknown[],
   ): Promise<ExecutionSummaryDto> {
     let config: NormalizedDtConfig;
     try {
@@ -66,10 +66,10 @@ export default class ExecutionsService {
       throw error;
     }
 
-    const provider = await this.providerRegistry.selectForExecution(
-      caller,
-      config.compute,
-    );
+    const provider = await this.providerRegistry.selectForExecution(caller, {
+      mode: config.manifest.mode,
+      infrastructure: config.infrastructure,
+    });
 
     const now = this.clock.now();
     const executionId = generateUuidV7(now.getTime());
@@ -88,8 +88,8 @@ export default class ExecutionsService {
       await this.repo.withTransaction((tx) =>
         this.repo.insertExecutionStarting(tx, {
           id: executionId,
-          dtId: config.metadata.dtId,
-          dtVersion: config.metadata.version,
+          dtId: config.manifest.id,
+          dtVersion: config.manifest.version,
           ownerType: 'user',
           ownerId: caller.sub,
           dtConfig: config,
@@ -99,6 +99,7 @@ export default class ExecutionsService {
             computeProviderId: provider.id,
             name: provider.name,
             providerKind: provider.providerKind,
+            maxJobDurationSec: provider.maxJobDurationSec,
             config: provider.config,
             capabilities: provider.capabilities,
           },
@@ -121,7 +122,7 @@ export default class ExecutionsService {
           eventType: 'execution.status_changed',
           executionId,
           ownerId: caller.sub,
-          dtId: config.metadata.dtId,
+          dtId: config.manifest.id,
           status: 'starting',
           previousStatus: null,
           outcome: null,

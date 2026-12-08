@@ -20,31 +20,32 @@ jest.setTimeout(35_000);
 
 function sampleConfig(): NormalizedDtConfig {
   return {
-    schemaVersion: '0.1-alpha',
-    metadata: { dtId: 'pg-int-dt', version: '1.0.0' },
-    stagedArtifacts: [
+    manifest: {
+      id: 'pg-int-dt',
+      version: '1.0.0',
+      mode: 'one_off',
+      lifecycle: { execute: ['/dt/run.sh'] },
+      parameters: {},
+    },
+    assets: [
       {
         name: 'main',
-        assetType: 'dt',
-        mountPath: '/dt',
-        source: { kind: 'inline', files: { 'run.sh': 'echo hi' } },
+        mode: 'stage',
+        targetPath: '/dt',
+        source: { type: 'inline', files: { 'run.sh': 'echo hi' } },
       },
     ],
-    runtimeConnections: [],
-    runtimeParameters: {},
-    compute: {
-      platform: 'DOCKER',
-      mode: 'ONE_OFF',
-      runtimeImage: 'alpine:3.21',
+    externalServices: [],
+    physicalTwins: [],
+    infrastructure: {
+      image: 'alpine:3.21',
       timeouts: {
-        stagingTimeoutSec: 60,
-        maxRuntimeSec: 0,
-        saveTimeoutSec: 30,
-        terminateTimeoutSec: 30,
+        stagingSec: 60,
+        saveSec: 30,
+        terminateSec: 30,
       },
     },
-    lifecycleCommands: { execute: ['/dt/run.sh'] },
-    rawDocument: {},
+    rawDocuments: [],
   };
 }
 
@@ -92,6 +93,7 @@ describeLive(
             providerKind: 'docker',
             config: { url: 'http://docker-socket-proxy:2375' },
             capabilities: {},
+            maxJobDurationSec: 0,
           },
           deferredWakeMs: 5000,
         }),

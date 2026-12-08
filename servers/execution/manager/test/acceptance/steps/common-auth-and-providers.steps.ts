@@ -125,7 +125,7 @@ Then(
       {
         withConnections: false,
         gitCredName: credName,
-        gitRef: 'v1.0.0',
+        gitTag: 'v1.0.0',
         gitSubpath: 'subpath-dt',
       },
     );
@@ -550,14 +550,16 @@ Given(
       },
     );
     // Also bind alice-cred as git credential for this continuous DT
-    const assets = cfg.assets as { items: Array<Record<string, unknown>> };
-    assets.items.push({
+    cfg.push({
+      schema: 'dtaas/dt/asset/v1alpha1',
       name: 'git-bound',
-      assetType: 'model',
       mode: 'stage',
-      mountPath: '/model',
-      credentialRef: { scope: 'user', name: credName },
-      store: { type: 'git', uri: 'https://test-stubs:8443/git/at-public.git' },
+      targetPath: '/model',
+      source: {
+        type: 'git',
+        uri: 'https://test-stubs:8443/git/at-public.git',
+        credentialRef: { scope: 'user', name: credName },
+      },
     });
     const execId = await submitExecutionConfig(this, 'alice', cfg);
     await this.waitForExecution('alice', execId, (d) => d.status === 'running');
@@ -581,14 +583,16 @@ Given(
       'platform-docker-tls',
       { withConnections: false },
     );
-    const assets = cfg.assets as { items: Array<Record<string, unknown>> };
-    assets.items.push({
+    cfg.push({
+      schema: 'dtaas/dt/asset/v1alpha1',
       name: 'git-bound',
-      assetType: 'model',
       mode: 'stage',
-      mountPath: '/model',
-      credentialRef: { scope: 'user', name: credName },
-      store: { type: 'git', uri: 'https://test-stubs:8443/git/at-public.git' },
+      targetPath: '/model',
+      source: {
+        type: 'git',
+        uri: 'https://test-stubs:8443/git/at-public.git',
+        credentialRef: { scope: 'user', name: credName },
+      },
     });
     const execId = await submitExecutionConfig(this, 'alice', cfg);
     const details = await this.waitForExecution(

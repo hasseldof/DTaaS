@@ -16,39 +16,36 @@ import InMemoryExecutionRepository from '../../support/in-memory-execution.repos
 import InMemoryJobQueue from '../../support/in-memory-job.queue.js';
 
 const VALID_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: test-twin
-  version: "1.0.0"
-assets:
-  items:
-    - name: code
-      assetType: dt
-      mode: inline
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: test-twin
+version: "1.0.0"
+mode: one_off
+lifecycle:
+  execute: ["/dt/run.sh"]
 `.trim();
 
-// Fix inline valid YAML for schemaVersion 0.1-alpha
 const DOCKER_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: test-twin
-  version: "1.0.0"
-assets:
-  items:
-    - name: code
-      assetType: dt
-      mode: stage
-      mountPath: /dt
-      store:
-        type: inline
-        files:
-          run.sh: "echo ok"
-  lifecycle:
-    execute: ["/dt/run.sh"]
-infrastructure:
-  platform: DOCKER
-  mode: ONE_OFF
-  runtimeImage: alpine:3.20
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: test-twin
+version: "1.0.0"
+mode: one_off
+workingDir: /dt
+lifecycle:
+  execute: ["/dt/run.sh"]
+---
+schema: dtaas/dt/asset/v1alpha1
+name: code
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    run.sh: "echo ok"
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+image: alpine:3.20
 `.trim();
 
 describe('ExecutionsService (2-step Start Saga & anti-enumeration)', () => {

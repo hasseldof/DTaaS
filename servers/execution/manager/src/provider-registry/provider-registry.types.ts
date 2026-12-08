@@ -58,6 +58,7 @@ export interface ComputeProviderSnapshot {
   readonly computeProviderId: string;
   readonly name: string;
   readonly providerKind: ProviderKind;
+  readonly maxJobDurationSec: number;
   readonly config: ProviderConfig;
   readonly capabilities: ProviderCapabilitiesMeta;
 }

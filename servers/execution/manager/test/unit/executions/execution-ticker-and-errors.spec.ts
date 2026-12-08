@@ -25,28 +25,30 @@ import InMemoryJobQueue from '../../support/in-memory-job.queue.js';
 
 describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', () => {
   const dtConfig: NormalizedDtConfig = {
-    schemaVersion: '0.1-alpha',
-    metadata: { dtId: 'dt-1', version: '1.0.0' },
-    stagedArtifacts: [],
-    runtimeConnections: [],
-    runtimeParameters: {},
-    compute: {
-      platform: 'DOCKER',
-      mode: 'ONE_OFF',
-      runtimeImage: 'alpine:3.20',
-      timeouts: {
-        stagingTimeoutSec: 60,
-        maxRuntimeSec: 300,
-        saveTimeoutSec: 1,
-        terminateTimeoutSec: 1,
+    manifest: {
+      id: 'dt-1',
+      version: '1.0.0',
+      mode: 'one_off',
+      workingDir: '/dt',
+      lifecycle: {
+        execute: ['run.sh'],
+        save: ['save.sh'],
+        terminate: ['term.sh'],
       },
     },
-    lifecycleCommands: {
-      execute: ['run.sh'],
-      save: ['save.sh'],
-      terminate: ['term.sh'],
+    assets: [],
+    infrastructure: {
+      image: 'alpine:3.20',
+      timeouts: {
+        stagingSec: 60,
+        maxRuntimeSec: 300,
+        saveSec: 1,
+        terminateSec: 1,
+      },
     },
-    rawDocument: {},
+    externalServices: [],
+    physicalTwins: [],
+    rawDocuments: [],
   };
 
   function makeConfig(): IConfig {
@@ -83,6 +85,7 @@ describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', ()
           computeProviderId: 'cp-1',
           name: 'docker',
           providerKind: 'docker',
+          maxJobDurationSec: 0,
           config: { url: 'http://docker:2375' },
           capabilities: {},
         },
@@ -168,6 +171,7 @@ describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', ()
           computeProviderId: 'cp-1',
           name: 'docker',
           providerKind: 'docker',
+          maxJobDurationSec: 0,
           config: { url: 'http://docker:2375' },
           capabilities: {},
         },
@@ -292,6 +296,7 @@ describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', ()
           computeProviderId: 'cp-1',
           name: 'docker',
           providerKind: 'docker',
+          maxJobDurationSec: 0,
           config: { url: 'http://docker:2375' },
           capabilities: {},
         },
@@ -365,7 +370,10 @@ describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', ()
 
     const noSaveConfig: NormalizedDtConfig = {
       ...dtConfig,
-      lifecycleCommands: { execute: ['run.sh'] },
+      manifest: {
+        ...dtConfig.manifest,
+        lifecycle: { execute: ['run.sh'] },
+      },
     };
 
     await repo.withTransaction(async (tx) => {
@@ -382,6 +390,7 @@ describe('ExecutionTicker, Worker error paths & Tasks NF17/timeout handling', ()
           computeProviderId: 'cp-1',
           name: 'docker',
           providerKind: 'docker',
+          maxJobDurationSec: 0,
           config: { url: 'http://docker:2375' },
           capabilities: {},
         },

@@ -14,13 +14,15 @@ import {
   type ICredentialBroker,
   type IComputeProviderCredentialCheck,
 } from '../credentials/index.js';
-import type { ComputeSpec } from '../dt-configuration/index.js';
 import {
   type CreateComputeProviderDto,
   type UpdateComputeProviderDto,
   validateProviderConfig,
 } from './dto/compute-providers.dto.js';
-import type { IComputeProviderRegistry } from './interfaces/compute-provider-registry.interface.js';
+import type {
+  IComputeProviderRegistry,
+  PlacementRequest,
+} from './interfaces/compute-provider-registry.interface.js';
 import type {
   IComputeProviderRepository,
   ProviderListScope,
@@ -114,11 +116,11 @@ export default class ComputeProvidersService
 
   async selectForExecution(
     caller: CallerIdentity,
-    computeSpec: ComputeSpec,
+    request: PlacementRequest,
   ): Promise<ComputeProviderRecord> {
     const filter = this.authz.readableComputeProviderFilter(caller);
     const visible = await this.repo.list(filter, 'all');
-    return evaluatePlacement(caller, visible, computeSpec, this.authz);
+    return evaluatePlacement(caller, visible, request, this.authz);
   }
 
   async findById(id: string): Promise<ComputeProviderRecord | undefined> {

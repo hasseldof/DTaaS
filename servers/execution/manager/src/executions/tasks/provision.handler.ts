@@ -1,5 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { NormalizedDtConfig } from '../../dt-configuration/index.js';
+import {
+  isDirectPhysicalTwinConnection,
+  type NormalizedDtConfig,
+} from '../../dt-configuration/index.js';
 import {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   type IComputeProviderAdapterRegistry,
@@ -13,14 +16,29 @@ import type {
 
 function collectProvisionBindingKeys(config: NormalizedDtConfig): string[] {
   const keys = ['compute_provider'];
-  if (config.compute.imagePullCredentialRef && config.compute.runtimeImage) {
+  if (config.infrastructure.imagePullCredentialRef) {
     keys.push('image_registry');
   }
-  for (const artifact of config.stagedArtifacts) {
-    if (artifact.credentialRef) keys.push(`staged:${artifact.name}`);
+  for (const asset of config.assets) {
+    if (asset.mode === 'stage') {
+      if (asset.source.type === 'git' && asset.source.credentialRef) {
+        keys.push(`staged:${asset.name}`);
+      }
+    } else if (asset.source.credentialRef) {
+      keys.push(`linked:${asset.name}`);
+    }
   }
-  for (const conn of config.runtimeConnections) {
-    if (conn.credentialRef) keys.push(`${conn.origin}:${conn.alias}`);
+  for (const svc of config.externalServices) {
+    if (svc.credentialRef) {
+      keys.push(`external_service:${svc.name}`);
+    }
+  }
+  for (const pt of config.physicalTwins) {
+    pt.connections?.forEach((conn, connIndex) => {
+      if (isDirectPhysicalTwinConnection(conn) && conn.credentialRef) {
+        keys.push(`physical_twin:${pt.name}:${connIndex}`);
+      }
+    });
   }
   return keys;
 }
@@ -35,7 +53,7 @@ export default class ProvisionHandler implements IActionHandler {
   ) {}
 
   timeoutSec(execution: ExecutionRecord): number {
-    return execution.dtConfig.compute.timeouts.stagingTimeoutSec;
+    return execution.dtConfig.infrastructure.timeouts.stagingSec;
   }
 
   bindingKeys(execution: ExecutionRecord): readonly string[] {

@@ -32,41 +32,49 @@ import InMemoryExecutionRepository from '../../support/in-memory-execution.repos
 import InMemoryJobQueue from '../../support/in-memory-job.queue.js';
 
 const DOCKER_CONTINUOUS_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: shm-twin
-  version: "0.1.0"
-assets:
-  items:
-    - name: code
-      assetType: dt
-      mode: stage
-      mountPath: /dt
-      store:
-        type: inline
-        files:
-          run.sh: "sleep 60"
-  lifecycle:
-    execute: ["/dt/run.sh"]
-    save: ["/dt/save.sh"]
-    terminate: ["/dt/term.sh"]
-infrastructure:
-  platform: DOCKER
-  mode: CONTINUOUS
-  runtimeImage: python:3.12-slim
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: shm-twin
+version: "0.1.0"
+mode: continuous
+workingDir: /dt
+lifecycle:
+  execute: ["/dt/run.sh"]
+  save: ["/dt/save.sh"]
+  terminate: ["/dt/term.sh"]
+---
+schema: dtaas/dt/asset/v1alpha1
+name: code
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    run.sh: "sleep 60"
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: platform
+  name: docker
+image: python:3.12-slim
 `.trim();
 
 const GITLAB_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: gl-twin
-  version: "0.1.0"
-assets: {}
-infrastructure:
-  platform: GITLAB_CI
-  mode: ONE_OFF
-  timeouts:
-    maxRuntimeSec: 600
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: gl-twin
+version: "0.1.0"
+mode: one_off
+lifecycle:
+  execute: ["./lifecycle/execute"]
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: platform
+  name: gitlab
+image: alpine:3.21
+timeouts:
+  maxRuntimeSec: 600
 `.trim();
 
 describe('ExecutionReconciler + ExecutionJobWorker + Tasks integration', () => {
@@ -141,8 +149,10 @@ describe('ExecutionReconciler + ExecutionJobWorker + Tasks integration', () => {
     });
 
     const providerRegistry: IComputeProviderRegistry = {
-      selectForExecution: async (_c, spec) =>
-        providerFor(spec.platform === 'GITLAB_CI' ? 'gitlab' : 'docker'),
+      selectForExecution: async (_c, req) =>
+        providerFor(
+          req.infrastructure.provider?.name === 'gitlab' ? 'gitlab' : 'docker',
+        ),
       findById: async () => undefined,
       isActive: async () => true,
     };

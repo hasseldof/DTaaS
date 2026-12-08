@@ -17,7 +17,11 @@ import type {
   ReleaseResult,
   StopResult,
 } from '../provider-adapters.types.js';
-import { buildRuntimeConfigBundle } from '../runtime-config.builder.js';
+import {
+  buildGitLabJobSpec,
+  buildRuntimeConfigBundle,
+  hasRuntimeConfigData,
+} from '../runtime-config.builder.js';
 import {
   type GitLabConnection,
   GitLabHttpError,
@@ -212,45 +216,54 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         return { outcome: 'started', phase: 'pending' };
       }
 
-      // Pre-mutation read-only probe so pre-connect/project errors leave attempted_mutation=false
-      await this.gitlab.getProject(conn, glConfig.project, ctx.signal);
-
-      const ref =
-        ctx.config.compute.gitlabOptions?.ref ?? glConfig.branch ?? 'main';
-      const dtName =
-        ctx.config.compute.gitlabOptions?.dtName ?? ctx.config.metadata.dtId;
-      const runnerTag =
-        ctx.config.compute.gitlabOptions?.runnerTag ?? glConfig.runnerTag;
-
-      const runtimeBundle = buildRuntimeConfigBundle(
-        ctx.executionId,
-        ctx.config,
-        ctx.secrets,
-        { includeStagedAssets: true },
+      // Pre-mutation read-only probe also auto-resolves default_branch when branch is omitted
+      const projectMeta = await this.gitlab.getProject(
+        conn,
+        glConfig.project,
+        ctx.signal,
       );
+      const ref = glConfig.branch ?? projectMeta.default_branch ?? 'main';
 
+      const jobSpec = buildGitLabJobSpec(ctx.config, ctx.secrets);
       const variables: GitLabVariableInput[] = [
         {
           key: 'DTAAS_EXECUTION_ID',
           value: ctx.executionId,
           variable_type: 'env_var',
         },
-        { key: 'DTName', value: dtName, variable_type: 'env_var' },
-        ...(runnerTag
+        {
+          key: 'DTAAS_IMAGE',
+          value: ctx.config.infrastructure.image,
+          variable_type: 'env_var',
+        },
+        ...(glConfig.runnerTag
           ? [
               {
-                key: 'RunnerTag',
-                value: runnerTag,
+                key: 'DTAAS_RUNNER_TAG',
+                value: glConfig.runnerTag,
                 variable_type: 'env_var' as const,
               },
             ]
           : []),
         {
-          key: 'DTAAS_RUNTIME_CONFIG',
-          value: JSON.stringify(runtimeBundle),
+          key: 'DTAAS_JOB_SPEC',
+          value: JSON.stringify(jobSpec),
           variable_type: 'file',
         },
       ];
+
+      if (hasRuntimeConfigData(ctx.config)) {
+        const runtimeBundle = buildRuntimeConfigBundle(
+          ctx.executionId,
+          ctx.config,
+          ctx.secrets,
+        );
+        variables.push({
+          key: 'DTAAS_RUNTIME_CONFIG',
+          value: JSON.stringify(runtimeBundle),
+          variable_type: 'file',
+        });
+      }
 
       await ctx.markAttemptedMutation();
       const created = await this.gitlab.triggerPipeline(
@@ -309,64 +322,19 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         };
       }
 
-      const parent = await this.gitlab.getPipeline(
+      const pipeline = await this.gitlab.getPipeline(
         conn,
         parsed.project,
         parsed.pipelineId,
         ctx.signal,
       );
-      const bridges = await this.gitlab.listBridges(
-        conn,
-        parsed.project,
-        parsed.pipelineId,
-        ctx.signal,
-      );
-      const downstream = bridges
-        .map((b) => b.downstream_pipeline)
-        .filter((p): p is GitLabPipelineResponse => Boolean(p));
-
-      if (downstream.length === 0) {
-        if (TERMINAL_PIPELINE_STATUSES.has(parent.status)) {
-          return {
-            isReachable: true,
-            observedStatus: 'ended',
-            endReason:
-              parent.status === 'canceled'
-                ? 'cancelled_externally'
-                : 'start_failed',
-            platformDetail: `Parent pipeline ended in "${parent.status}" without triggering a downstream DT pipeline`,
-            outputChunks: [],
-            updatedLogCursor: ctx.logCursor,
-            activeLifecycleScriptHandles: [],
-          };
-        }
-        return {
-          isReachable: true,
-          observedStatus: 'pending',
-          outputChunks: [],
-          updatedLogCursor: ctx.logCursor,
-          activeLifecycleScriptHandles: [],
-        };
-      }
-
-      if (downstream.length > 1) {
-        return {
-          isReachable: true,
-          observedStatus: 'ended',
-          endReason: 'start_failed',
-          platformDetail: `Expected 1 downstream DT pipeline, found ${downstream.length}`,
-          outputChunks: [],
-          updatedLogCursor: ctx.logCursor,
-          activeLifecycleScriptHandles: [],
-        };
-      }
-
-      const child = downstream[0];
-      const childProject = child.project_id
-        ? String(child.project_id)
-        : parsed.project;
       const jobs = (
-        await this.gitlab.listJobs(conn, childProject, child.id, ctx.signal)
+        await this.gitlab.listJobs(
+          conn,
+          parsed.project,
+          parsed.pipelineId,
+          ctx.signal,
+        )
       ).sort((a, b) => a.id - b.id);
 
       const prevCursor = parseTraceCursor(ctx.logCursor);
@@ -376,7 +344,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
       for (const job of jobs) {
         const traceText = await this.gitlab.getJobTrace(
           conn,
-          childProject,
+          parsed.project,
           job.id,
           ctx.signal,
         );
@@ -399,7 +367,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         ? new Date(executeJob.started_at)
         : undefined;
 
-      if (!TERMINAL_PIPELINE_STATUSES.has(child.status)) {
+      if (!TERMINAL_PIPELINE_STATUSES.has(pipeline.status)) {
         const isExecuteRunning =
           executeJob !== undefined &&
           !PRE_RUN_JOB_STATUSES.has(executeJob.status);
@@ -415,10 +383,10 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
 
       let endReason: ObservedEndReason;
       let exitCode: number | undefined;
-      if (child.status === 'success') {
+      if (pipeline.status === 'success') {
         endReason = 'exited';
         exitCode = 0;
-      } else if (child.status === 'canceled') {
+      } else if (pipeline.status === 'canceled') {
         endReason = 'cancelled_externally';
       } else if (
         jobs.some((j) => j.failure_reason === 'job_execution_timeout')
@@ -437,7 +405,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         ...(executeStartedAt ? { executeStartedAt } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         endReason,
-        platformDetail: `Downstream pipeline #${child.id} finished with status "${child.status}"`,
+        platformDetail: `Pipeline #${pipeline.id} finished with status "${pipeline.status}"`,
         outputChunks,
         updatedLogCursor,
         activeLifecycleScriptHandles: [],
@@ -614,32 +582,6 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
     const allTargets = new Map<string, ParsedPipelineHandle>();
     for (const root of roots) {
       allTargets.set(formatPipelineHandle(root.project, root.pipelineId), root);
-      let bridges: Awaited<ReturnType<IGitLabClient['listBridges']>>;
-      try {
-        bridges = await this.gitlab.listBridges(
-          conn,
-          root.project,
-          root.pipelineId,
-          signal,
-        );
-      } catch (error: unknown) {
-        if (error instanceof GitLabHttpError && error.status === 404) {
-          allTargets.delete(
-            formatPipelineHandle(root.project, root.pipelineId),
-          );
-          continue;
-        }
-        throw error;
-      }
-      for (const b of bridges) {
-        const ds = b.downstream_pipeline;
-        if (!ds) continue;
-        const dsProject = ds.project_id ? String(ds.project_id) : root.project;
-        allTargets.set(formatPipelineHandle(dsProject, ds.id), {
-          project: dsProject,
-          pipelineId: ds.id,
-        });
-      }
     }
 
     for (const [key, target] of allTargets.entries()) {

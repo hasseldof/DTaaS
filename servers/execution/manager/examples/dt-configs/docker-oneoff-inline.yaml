@@ -1,40 +1,37 @@
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: docker-oneoff-inline
-  version: "1.0.0"
-
-assets:
-  lifecycle:
-    execute:
-      - "/dt/lifecycle/execute"
-  parameters:
-    stepSizeSec: 1
-    durationSec: 5
-  items:
-    - name: dt-scripts
-      assetType: dt
-      mode: stage
-      mountPath: /dt
-      store:
-        type: inline
-        files:
-          lifecycle/execute: |
-            #!/bin/sh
-            set -e
-            echo "execution=$DTAAS_EXECUTION_ID started"
-            cat "$DTAAS_RUNTIME_CONFIG"
-            echo "done"
-
-infrastructure:
-  platform: DOCKER
-  os: linux
-  arch: amd64
-  mode: ONE_OFF
-  runtimeImage: alpine:3.21
-  resources:
-    cpuCores: 0.5
-    memoryMb: 128
-    pidsLimit: 64
-  timeouts:
-    stagingTimeoutSec: 30
-    maxRuntimeSec: 120
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: docker-oneoff-inline
+version: "1.0.0"
+mode: one_off
+workingDir: /dt
+lifecycle:
+  execute: ["/dt/lifecycle/execute"]
+parameters:
+  stepSizeSec: 1
+  durationSec: 5
+---
+schema: dtaas/dt/asset/v1alpha1
+name: dt-scripts
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    lifecycle/execute: |
+      #!/bin/sh
+      set -e
+      echo "execution=$DTAAS_EXECUTION_ID started"
+      cat "$DTAAS_RUNTIME_CONFIG"
+      echo "done"
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+image: alpine:3.21
+os: linux
+arch: amd64
+resources:
+  cpuCores: 0.5
+  memoryMb: 128
+  pidsLimit: 64
+timeouts:
+  stagingSec: 30
+  maxRuntimeSec: 120

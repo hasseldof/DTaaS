@@ -379,7 +379,7 @@ function decideStarting(state: PolicyState): void {
           makeStatusEvent(view, 'starting', 'running', execAt, null),
         );
         const isCleanOneOff =
-          view.execution.dtConfig.compute.mode === 'ONE_OFF' &&
+          view.execution.dtConfig.manifest.mode === 'one_off' &&
           view.observation.observedStatus === 'ended' &&
           view.observation.exitCode === 0;
         const finalStatus: ExecutionStatus = isCleanOneOff
@@ -478,14 +478,26 @@ function decideStarting(state: PolicyState): void {
   }
 }
 
-function decideRunning(state: PolicyState, maxRuntimeMs: number | null): void {
+function resolveEffectiveMaxRuntimeSec(view: ExecutionView): number | null {
+  const dtCap = view.execution.dtConfig.infrastructure.timeouts.maxRuntimeSec;
+  const providerCap = view.execution.computeProviderSnapshot.maxJobDurationSec;
+  const bounds = [dtCap, providerCap].filter(
+    (v): v is number => typeof v === 'number' && v > 0,
+  );
+  return bounds.length > 0 ? Math.min(...bounds) : null;
+}
+
+function decideRunning(
+  state: PolicyState,
+  effectiveMaxRuntimeSec: number | null,
+  maxRuntimeMs: number | null,
+): void {
   const { view, cfg, now, nowMs, out, isFreshFacts } = state;
-  const maxRuntimeSec = view.execution.dtConfig.compute.timeouts.maxRuntimeSec;
 
   if (maxRuntimeMs !== null && nowMs >= maxRuntimeMs) {
     state.effectiveStatus = 'terminating';
     state.effectiveStopReason = 'platform_time_limit';
-    state.effectiveStopDetail = `Execution exceeded maxRuntimeSec (${maxRuntimeSec}s)`;
+    state.effectiveStopDetail = `Execution exceeded max runtime limit (${effectiveMaxRuntimeSec}s)`;
     out.status = 'terminating';
     out.stopCause = {
       reason: state.effectiveStopReason,
@@ -509,14 +521,14 @@ function decideRunning(state: PolicyState, maxRuntimeMs: number | null): void {
       view.observation.observedStatus === 'gone')
   ) {
     const isCleanOneOff =
-      view.execution.dtConfig.compute.mode === 'ONE_OFF' &&
+      view.execution.dtConfig.manifest.mode === 'one_off' &&
       view.observation.observedStatus === 'ended' &&
       view.observation.exitCode === 0;
     const nextStatus: ExecutionStatus = isCleanOneOff ? 'completed' : 'failed';
     const defaultFailReason =
       view.observation.observedStatus === 'gone'
         ? 'environment_gone'
-        : view.execution.dtConfig.compute.mode === 'CONTINUOUS'
+        : view.execution.dtConfig.manifest.mode === 'continuous'
           ? 'continuous_ended'
           : 'exited_nonzero';
     const outcome: ExecutionOutcomeUpdate = {
@@ -557,7 +569,7 @@ function applySaveCommand(state: PolicyState): boolean {
     };
     return false;
   }
-  if (!view.execution.dtConfig.lifecycleCommands?.save?.length) {
+  if (!view.execution.dtConfig.manifest.lifecycle.save?.length) {
     out.reply = {
       accepted: false,
       errorCode: 'unprocessable_entity',
@@ -595,7 +607,7 @@ function decideTerminating(
 
   const userRequested = state.effectiveTerminateRequestedAt !== null;
   const hasTerminateCmd = Boolean(
-    view.execution.dtConfig.lifecycleCommands?.terminate?.length,
+    view.execution.dtConfig.manifest.lifecycle.terminate?.length,
   );
   const terminateAttempted = view.actionRuns.some(
     (a) => a.kind === 'terminate' && TERMINATE_ATTEMPTED_STATUSES.has(a.status),
@@ -874,14 +886,15 @@ export function decide(
   }
 
   // 5. Running state transitions (Rows 18-22) BEFORE save command (Rows 15-17)
-  const maxRuntimeSec = view.execution.dtConfig.compute.timeouts.maxRuntimeSec;
+  const effectiveMaxRuntimeSec = resolveEffectiveMaxRuntimeSec(view);
   const maxRuntimeMs =
-    maxRuntimeSec > 0 && state.effectiveStartedRunningAt
-      ? state.effectiveStartedRunningAt.getTime() + maxRuntimeSec * 1000
+    effectiveMaxRuntimeSec !== null && state.effectiveStartedRunningAt
+      ? state.effectiveStartedRunningAt.getTime() +
+        effectiveMaxRuntimeSec * 1000
       : null;
 
   if (state.effectiveStatus === 'running') {
-    decideRunning(state, maxRuntimeMs);
+    decideRunning(state, effectiveMaxRuntimeSec, maxRuntimeMs);
   }
 
   if (command?.kind === 'save') {

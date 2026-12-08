@@ -39,7 +39,11 @@ describeLive('GitLab HTTP contract double integration', () => {
         ) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
-            JSON.stringify({ id: 42, path_with_namespace: 'group/dt-runner' }),
+            JSON.stringify({
+              id: 42,
+              path_with_namespace: 'group/dt-runner',
+              default_branch: 'main',
+            }),
           );
           return;
         }
@@ -95,46 +99,22 @@ describeLive('GitLab HTTP contract double integration', () => {
           return;
         }
 
-        if (req.method === 'GET' && /\/pipelines\/(701|702)$/.test(urlPath)) {
+        if (req.method === 'GET' && /\/pipelines\/701$/.test(urlPath)) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ id: 701, status: pipelineStatus }));
           return;
         }
 
-        if (
-          req.method === 'GET' &&
-          /\/pipelines\/(701|702)\/jobs$/.test(urlPath)
-        ) {
+        if (req.method === 'GET' && /\/pipelines\/701\/jobs$/.test(urlPath)) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify([
               {
                 id: 9001,
-                name: 'execute_dt',
+                name: 'execute_untagged',
                 stage: 'execute',
                 status: executeJobStatus,
                 started_at: executeStartedAt,
-              },
-            ]),
-          );
-          return;
-        }
-
-        if (
-          req.method === 'GET' &&
-          /\/pipelines\/701\/bridges$/.test(urlPath)
-        ) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify([
-              {
-                id: 801,
-                name: 'trigger_dt',
-                status: pipelineStatus,
-                downstream_pipeline: {
-                  id: 702,
-                  status: pipelineStatus,
-                },
               },
             ]),
           );
@@ -149,7 +129,7 @@ describeLive('GitLab HTTP contract double integration', () => {
 
         if (
           req.method === 'POST' &&
-          /\/pipelines\/(701|702)\/cancel$/.test(urlPath)
+          /\/pipelines\/701\/cancel$/.test(urlPath)
         ) {
           pipelineStatus = 'canceled';
           executeJobStatus = 'canceled';
@@ -193,34 +173,38 @@ describeLive('GitLab HTTP contract double integration', () => {
       providerKind: 'gitlab',
       config: { url: baseUrl, project: 'group/dt-runner', branch: 'main' },
       capabilities: {},
+      maxJobDurationSec: 0,
     };
     const cfg: NormalizedDtConfig = {
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'gl-dt', version: '1.0.0' },
-      stagedArtifacts: [
+      manifest: {
+        id: 'gl-dt',
+        version: '1.0.0',
+        mode: 'one_off',
+        lifecycle: { execute: ['/dt/run.sh'] },
+        parameters: { alpha: 42 },
+      },
+      assets: [
         {
           name: 'dt-src',
-          assetType: 'dt',
-          mountPath: '/dt',
+          mode: 'stage',
+          targetPath: '/dt',
           source: {
-            kind: 'git',
+            type: 'git',
             uri: 'https://git.example.org/dt.git',
           },
         },
       ],
-      runtimeConnections: [],
-      runtimeParameters: { alpha: 42 },
-      compute: {
-        platform: 'GITLAB_CI',
-        mode: 'ONE_OFF',
+      externalServices: [],
+      physicalTwins: [],
+      infrastructure: {
+        image: 'alpine:3.21',
         timeouts: {
-          stagingTimeoutSec: 60,
-          maxRuntimeSec: 0,
-          saveTimeoutSec: 30,
-          terminateTimeoutSec: 30,
+          stagingSec: 60,
+          saveSec: 30,
+          terminateSec: 30,
         },
       },
-      rawDocument: {},
+      rawDocuments: [],
     };
 
     failNextPost = true;
@@ -258,6 +242,13 @@ describeLive('GitLab HTTP contract double integration', () => {
     });
     expect(recovery).toEqual({ outcome: 'started', phase: 'pending' });
     expect(resources[0]?.platformHandle).toBe('group/dt-runner:701');
+    expect(
+      lastCreatedVariables.find((v) => v.key === 'DTAAS_IMAGE')?.value,
+    ).toBe('alpine:3.21');
+    expect(
+      lastCreatedVariables.find((v) => v.key === 'DTAAS_JOB_SPEC')
+        ?.variable_type,
+    ).toBe('file');
     expect(
       lastCreatedVariables.find((v) => v.key === 'DTAAS_RUNTIME_CONFIG')
         ?.variable_type,

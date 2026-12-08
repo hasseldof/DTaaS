@@ -1,3 +1,5 @@
+export type DtConfigPayload = Record<string, unknown>[];
+
 export interface DtFixtureOptions {
   readonly stubBaseUrl: string;
   readonly providerName?: string;
@@ -7,7 +9,9 @@ export interface DtFixtureOptions {
   readonly cptCredName?: string;
   readonly gitCredName?: string;
   readonly gitUri?: string;
-  readonly gitRef?: string;
+  readonly gitBranch?: string;
+  readonly gitTag?: string;
+  readonly gitCommit?: string;
   readonly gitSubpath?: string;
   readonly memoryMb?: number;
   readonly pidsLimit?: number;
@@ -22,9 +26,6 @@ export interface DtFixtureOptions {
   readonly forbiddenTargetHost?: string;
   readonly forbiddenTargetPort?: number;
   readonly expectedSecretMarkers?: readonly string[];
-  readonly gitlabDtName?: string;
-  readonly gitlabBranch?: string;
-  readonly gitlabRunnerTag?: string;
 }
 
 function buildOneOffExecuteScript(extraExitCode = 0): string {
@@ -68,8 +69,7 @@ function buildOneOffExecuteScript(extraExitCode = 0): string {
   ].join('\n');
 }
 
-function buildProviderPin(
-  platform: 'DOCKER' | 'GITLAB_CI' | 'ANY_CONTAINER',
+function buildInfrastructurePart(
   providerName?: string,
   extra?: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -81,198 +81,236 @@ function buildProviderPin(
       : 'user';
 
   return {
-    platform,
-    ...(providerName ? { computeProvider: { scope, name: providerName } } : {}),
+    schema: 'dtaas/dt/infrastructure/v1alpha1',
+    ...(providerName ? { provider: { scope, name: providerName } } : {}),
+    image: 'alpine:3.21',
     os: 'linux',
     arch: 'amd64',
     ...extra,
   };
 }
 
-function buildConnections(opts: DtFixtureOptions): {
-  items: Record<string, unknown>[];
-  externalServices?: Record<string, unknown>[];
-  physicalTwins?: Record<string, unknown>[];
-} {
+function buildConnectionParts(
+  opts: DtFixtureOptions,
+): Record<string, unknown>[] {
   const withConn = opts.withConnections !== false;
   if (!withConn) {
-    return { items: [] };
+    return [];
   }
-  const items: Record<string, unknown>[] = [
+  return [
     {
+      schema: 'dtaas/dt/asset/v1alpha1',
       name: 'at-linked-data',
-      assetType: 'data',
       mode: 'link',
-      alias: 'data-stub',
-      store: { type: 'http', uri: `${opts.stubBaseUrl}/data/at` },
-      ...(opts.dataCredName
-        ? { credentialRef: { scope: 'user', name: opts.dataCredName } }
-        : {}),
+      source: {
+        type: 'http',
+        uri: `${opts.stubBaseUrl}/data/at`,
+        ...(opts.dataCredName
+          ? { credentialRef: { scope: 'user', name: opts.dataCredName } }
+          : {}),
+      },
     },
-  ];
-  const externalServices: Record<string, unknown>[] = [
     {
-      alias: 'ce-stub',
-      serviceType: 'custom',
+      schema: 'dtaas/dt/external-service/v1alpha1',
+      name: 'ce-stub',
       endpoint: `${opts.stubBaseUrl}/ce/at`,
       ...(opts.ceCredName
         ? { credentialRef: { scope: 'user', name: opts.ceCredName } }
         : {}),
     },
-  ];
-  const physicalTwins: Record<string, unknown>[] = [
     {
-      alias: 'cpt-stub',
-      protocol: 'http',
-      endpoint: `${opts.stubBaseUrl}/cpt/at`,
-      ...(opts.cptCredName
-        ? { credentialRef: { scope: 'user', name: opts.cptCredName } }
-        : {}),
+      schema: 'dtaas/dt/physical-twin/v1alpha1',
+      name: 'cpt-stub',
+      connections: [
+        {
+          endpoint: `${opts.stubBaseUrl}/cpt/at`,
+          ...(opts.cptCredName
+            ? { credentialRef: { scope: 'user', name: opts.cptCredName } }
+            : {}),
+        },
+      ],
     },
   ];
-  return { items, externalServices, physicalTwins };
 }
 
 export function buildDtConfig(
   name: string,
   opts: DtFixtureOptions,
-): Record<string, unknown> {
+): DtConfigPayload {
   const prov = opts.providerName;
 
   switch (name) {
     case 'at-oneoff':
     case 'at-git-public':
     case 'at-git-private': {
-      const conn = buildConnections(opts);
+      const connParts = buildConnectionParts(opts);
       const useGit =
         name === 'at-git-public' ||
         name === 'at-git-private' ||
         Boolean(opts.gitUri);
-      const dtItem: Record<string, unknown> = useGit
+      const dtAssetPart: Record<string, unknown> = useGit
         ? {
+            schema: 'dtaas/dt/asset/v1alpha1',
             name: 'dt-repo',
-            assetType: 'dt',
             mode: 'stage',
-            mountPath: '/dt',
-            ...(opts.gitCredName
-              ? { credentialRef: { scope: 'user', name: opts.gitCredName } }
-              : {}),
-            store: {
+            targetPath: '/dt',
+            source: {
               type: 'git',
               uri:
                 opts.gitUri ??
                 (name === 'at-git-private'
                   ? 'https://test-stubs:8443/git/at-private.git'
                   : 'https://test-stubs:8443/git/at-public.git'),
-              ...(opts.gitRef ? { ref: opts.gitRef } : {}),
+              ...(opts.gitBranch ? { branch: opts.gitBranch } : {}),
+              ...(opts.gitTag ? { tag: opts.gitTag } : {}),
+              ...(opts.gitCommit ? { commit: opts.gitCommit } : {}),
               ...(opts.gitSubpath ? { subpath: opts.gitSubpath } : {}),
+              ...(opts.gitCredName
+                ? { credentialRef: { scope: 'user', name: opts.gitCredName } }
+                : {}),
             },
           }
         : {
+            schema: 'dtaas/dt/asset/v1alpha1',
             name: 'dt-inline',
-            assetType: 'dt',
             mode: 'stage',
-            mountPath: '/dt',
-            store: {
+            targetPath: '/dt',
+            source: {
               type: 'inline',
               files: { 'lifecycle/execute': buildOneOffExecuteScript(0) },
             },
           };
 
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: name, version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: name,
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/lifecycle/execute'] },
           parameters: { stepSec: 1 },
-          items: [dtItem, ...conn.items],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
+        dtAssetPart,
+        buildInfrastructurePart(prov, {
           resources: {
             pidsLimit: opts.pidsLimit ?? 64,
             ...(opts.gpuCount !== undefined ? { gpuCount: opts.gpuCount } : {}),
           },
           timeouts: {
-            stagingTimeoutSec: 30,
+            stagingSec: 30,
             maxRuntimeSec: opts.maxRuntimeSec ?? 60,
           },
         }),
-        ...(conn.externalServices
-          ? { externalServices: conn.externalServices }
-          : {}),
-        ...(conn.physicalTwins ? { physicalTwins: conn.physicalTwins } : {}),
-      };
+        ...connParts,
+      ];
     }
 
     case 'at-oneoff-offline': {
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'at-oneoff-offline', version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'at-oneoff-offline',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/lifecycle/execute'] },
-          items: [
-            {
-              name: 'dt-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: {
-                type: 'inline',
-                files: {
-                  'lifecycle/execute': [
-                    '#!/bin/sh',
-                    'set -eu',
-                    'echo "AT_OFFLINE_RUNNING"',
-                    'test -z "${DTAAS_RUNTIME_CONFIG:-}"',
-                    'echo "AT_OFFLINE_DONE"',
-                  ].join('\n'),
-                },
-              },
-            },
-          ],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 60 },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'dt-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'lifecycle/execute': [
+                '#!/bin/sh',
+                'set -eu',
+                'echo "AT_OFFLINE_RUNNING"',
+                'test -z "${DTAAS_RUNTIME_CONFIG:-}"',
+                'echo "AT_OFFLINE_DONE"',
+              ].join('\n'),
+            },
+          },
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: { stagingSec: 30, maxRuntimeSec: 60 },
         }),
-      };
+      ];
+    }
+
+    case 'at-oneoff-slow': {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'at-oneoff-slow',
+          version: '1.0.0',
+          mode: 'one_off',
+          lifecycle: { execute: ['/dt/lifecycle/execute'] },
+        },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'dt-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'lifecycle/execute': [
+                '#!/bin/sh',
+                'set -u',
+                'trap \'echo "AT_SLOW_SIGTERM"; exit 0\' TERM INT',
+                'echo "AT_SLOW_STARTED"',
+                'i=0',
+                'while [ "$i" -lt 60 ]; do',
+                '  i=$((i + 1))',
+                '  echo "AT_SLOW_TICK_$i"',
+                '  sleep 1 &',
+                '  wait $! || true',
+                'done',
+                'echo "AT_ONEOFF_DONE"',
+              ].join('\n'),
+            },
+          },
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: {
+            stagingSec: 30,
+            maxRuntimeSec: opts.maxRuntimeSec ?? 120,
+          },
+        }),
+      ];
     }
 
     case 'at-oneoff-failing': {
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'at-oneoff-failing', version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'at-oneoff-failing',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/lifecycle/execute'] },
-          items: [
-            {
-              name: 'dt-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: {
-                type: 'inline',
-                files: {
-                  'lifecycle/execute': [
-                    '#!/bin/sh',
-                    'echo "AT_FAILING_BEFORE_EXIT"',
-                    'echo "AT_FAILING_STDERR_REASON" >&2',
-                    'exit 42',
-                  ].join('\n'),
-                },
-              },
-            },
-          ],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 60 },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'dt-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'lifecycle/execute': [
+                '#!/bin/sh',
+                'echo "AT_FAILING_BEFORE_EXIT"',
+                'echo "AT_FAILING_STDERR_REASON" >&2',
+                'exit 42',
+              ].join('\n'),
+            },
+          },
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: { stagingSec: 30, maxRuntimeSec: 60 },
         }),
-      };
+      ];
     }
 
     case 'at-continuous':
@@ -339,112 +377,105 @@ export function buildDtConfig(
         ].join('\n');
       }
 
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: name, version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: name,
+          version: '1.0.0',
+          mode: 'continuous',
           lifecycle,
-          items: [
-            {
-              name: 'dt-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: { type: 'inline', files },
-            },
-          ],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'CONTINUOUS',
-          runtimeImage: 'alpine:3.21',
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'dt-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: { type: 'inline', files },
+        },
+        buildInfrastructurePart(prov, {
           resources: { pidsLimit: 64 },
           timeouts: {
-            stagingTimeoutSec: 30,
-            maxRuntimeSec: 0,
-            saveTimeoutSec: opts.saveTimeoutSec ?? 15,
-            terminateTimeoutSec: opts.terminateTimeoutSec ?? 15,
+            stagingSec: 30,
+            saveSec: opts.saveTimeoutSec ?? 15,
+            terminateSec: opts.terminateTimeoutSec ?? 15,
           },
         }),
-      };
+      ];
     }
 
     case 'probe-creds': {
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'probe-creds', version: '1.0.0' },
-        assets: {
+      const parts: DtConfigPayload = [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'probe-creds',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/probe/run.sh'] },
-          items: [
-            {
-              name: 'store-allowed',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              ...(opts.gitCredName
-                ? { credentialRef: { scope: 'user', name: opts.gitCredName } }
-                : {}),
-              store: {
-                type: 'git',
-                uri: 'https://test-stubs:8443/git/at-public.git',
-              },
+        },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'store-allowed',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'git',
+            uri: 'https://test-stubs:8443/git/at-public.git',
+            ...(opts.gitCredName
+              ? { credentialRef: { scope: 'user', name: opts.gitCredName } }
+              : {}),
+          },
+        },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'probe-runner',
+          mode: 'stage',
+          targetPath: '/probe',
+          source: {
+            type: 'inline',
+            files: {
+              'run.sh': [
+                '#!/bin/sh',
+                'set -eu',
+                'test -x /dt/lifecycle/execute',
+                "env_dump=\"$(tr '\\0' '\\n' < /proc/self/environ)\"",
+                '! printf "%s" "$env_dump" | grep -qiE "OPENBAO|DATABASE|PGPASSWORD|RABBITMQ|POSTGRES"',
+                'test "$DTAAS_RUNTIME_CONFIG" = "/run/dt-runtime/runtime-config.json"',
+                'ls -ld /run/dt-runtime | grep -q "drwx------"',
+                'ls -l /run/dt-runtime/runtime-config.json | grep -q "^-rw-------"',
+                'df -T /run/dt-runtime | grep -qi tmpfs',
+                'cfg="$(cat /run/dt-runtime/runtime-config.json)"',
+                'echo "PROBE_CREDS_CFG=$cfg"',
+                'echo "PROBE_CREDS_OK"',
+              ].join('\n'),
             },
+          },
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: { stagingSec: 30, maxRuntimeSec: 60 },
+        }),
+      ];
+
+      if (opts.ceCredName) {
+        parts.push({
+          schema: 'dtaas/dt/external-service/v1alpha1',
+          name: 'svc-allowed',
+          endpoint: `${opts.stubBaseUrl}/ce/probe`,
+          credentialRef: { scope: 'user', name: opts.ceCredName },
+        });
+      }
+      if (opts.cptCredName) {
+        parts.push({
+          schema: 'dtaas/dt/physical-twin/v1alpha1',
+          name: 'pt-allowed',
+          connections: [
             {
-              name: 'probe-runner',
-              assetType: 'tool',
-              mode: 'stage',
-              mountPath: '/probe',
-              store: {
-                type: 'inline',
-                files: {
-                  'run.sh': [
-                    '#!/bin/sh',
-                    'set -eu',
-                    'test -x /dt/lifecycle/execute',
-                    "env_dump=\"$(tr '\\0' '\\n' < /proc/self/environ)\"",
-                    '! printf "%s" "$env_dump" | grep -qiE "OPENBAO|DATABASE|PGPASSWORD|RABBITMQ|POSTGRES"',
-                    'ls -ld /run/dt-runtime | grep -q "drwx------"',
-                    'ls -l /run/dt-runtime/connections.json | grep -q "^-rw-------"',
-                    'df -T /run/dt-runtime | grep -qi tmpfs',
-                    'cfg="$(cat /run/dt-runtime/connections.json)"',
-                    'echo "PROBE_CREDS_CFG=$cfg"',
-                    'echo "PROBE_CREDS_OK"',
-                  ].join('\n'),
-                },
-              },
+              endpoint: `${opts.stubBaseUrl}/cpt/probe`,
+              credentialRef: { scope: 'user', name: opts.cptCredName },
             },
           ],
-        },
-        ...(opts.ceCredName
-          ? {
-              externalServices: [
-                {
-                  alias: 'svc-allowed',
-                  serviceType: 'custom',
-                  endpoint: `${opts.stubBaseUrl}/ce/probe`,
-                  credentialRef: { scope: 'user', name: opts.ceCredName },
-                },
-              ],
-            }
-          : {}),
-        ...(opts.cptCredName
-          ? {
-              physicalTwins: [
-                {
-                  alias: 'pt-allowed',
-                  protocol: 'http',
-                  endpoint: `${opts.stubBaseUrl}/cpt/probe`,
-                  credentialRef: { scope: 'user', name: opts.cptCredName },
-                },
-              ],
-            }
-          : {}),
-        // Override execute command to run our inline probe tool after git staged /dt
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 60 },
-        }),
-      };
+        });
+      }
+      return parts;
     }
 
     case 'probe-isolation': {
@@ -452,189 +483,129 @@ export function buildDtConfig(
         opts.forbiddenTargetHost && opts.forbiddenTargetPort
           ? `! nc -z -w 1 "${opts.forbiddenTargetHost}" ${opts.forbiddenTargetPort}`
           : 'true';
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'probe-isolation', version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'probe-isolation',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/probe.sh'] },
-          items: [
-            {
-              name: 'probe-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: {
-                type: 'inline',
-                files: {
-                  'probe.sh': [
-                    '#!/bin/sh',
-                    'set -eu',
-                    'test "$(id -u)" -ne 0',
-                    'grep -qE "^CapEff:\\s+0000000000000000$" /proc/self/status',
-                    'grep -qE "^NoNewPrivs:\\s+1$" /proc/self/status',
-                    'test ! -e /tmp/alice-sentinel',
-                    '! pgrep -f AT_CONTINUOUS >/dev/null 2>&1',
-                    targetCheck,
-                    'echo "PROBE_COMPLETE"',
-                  ].join('\n'),
-                },
-              },
-            },
-          ],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 60 },
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'probe-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'probe.sh': [
+                '#!/bin/sh',
+                'set -eu',
+                'test "$(id -u)" -ne 0',
+                'grep -qE "^CapEff:\\s+0000000000000000$" /proc/self/status',
+                'grep -qE "^NoNewPrivs:\\s+1$" /proc/self/status',
+                'test ! -e /tmp/alice-sentinel',
+                '! pgrep -f AT_CONTINUOUS >/dev/null 2>&1',
+                targetCheck,
+                'echo "PROBE_COMPLETE"',
+              ].join('\n'),
+            },
+          },
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: { stagingSec: 30, maxRuntimeSec: 60 },
         }),
-      };
+      ];
     }
 
     case 'probe-control': {
       const checks = (opts.forbiddenControlHosts ?? []).map(
         (target) => `! nc -z -w 1 "${target.host}" ${target.port}`,
       );
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'probe-control', version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'probe-control',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/probe.sh'] },
-          items: [
-            {
-              name: 'probe-control-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: {
-                type: 'inline',
-                files: {
-                  'probe.sh': [
-                    '#!/bin/sh',
-                    'set -eu',
-                    "GW=$(ip route | awk '/default/ {print $3}')",
-                    'test -n "$GW"',
-                    ...checks,
-                    '! nc -z -w 1 "$GW" 5432',
-                    '! nc -z -w 1 "$GW" 8200',
-                    '! nc -z -w 1 "$GW" 2375',
-                    '! nc -z -w 1 "$GW" 2376',
-                    '! nc -z -w 1 execms-postgres 5432',
-                    '! nc -z -w 1 openbao 8200',
-                    '! nc -z -w 1 docker-socket-proxy 2375',
-                    '! nc -z -w 1 docker-remote-tls 2376',
-                    'echo "PROBE_COMPLETE"',
-                  ].join('\n'),
-                },
-              },
-            },
-          ],
         },
-        externalServices: [
-          {
-            alias: 'ce-egress',
-            serviceType: 'custom',
-            endpoint: `${opts.stubBaseUrl}/ce/control-probe`,
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'probe-control-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'probe.sh': [
+                '#!/bin/sh',
+                'set -eu',
+                "GW=$(ip route | awk '/default/ {print $3}')",
+                'test -n "$GW"',
+                ...checks,
+                '! nc -z -w 1 "$GW" 5432',
+                '! nc -z -w 1 "$GW" 8200',
+                '! nc -z -w 1 "$GW" 2375',
+                '! nc -z -w 1 "$GW" 2376',
+                '! nc -z -w 1 execms-postgres 5432',
+                '! nc -z -w 1 openbao 8200',
+                '! nc -z -w 1 docker-socket-proxy 2375',
+                '! nc -z -w 1 docker-remote-tls 2376',
+                'echo "PROBE_COMPLETE"',
+              ].join('\n'),
+            },
           },
-        ],
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 60 },
+        },
+        {
+          schema: 'dtaas/dt/external-service/v1alpha1',
+          name: 'ce-egress',
+          endpoint: `${opts.stubBaseUrl}/ce/control-probe`,
+        },
+        buildInfrastructurePart(prov, {
+          timeouts: { stagingSec: 30, maxRuntimeSec: 60 },
         }),
-      };
+      ];
     }
 
     case 'probe-oom': {
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'probe-oom', version: '1.0.0' },
-        assets: {
+      return [
+        {
+          schema: 'dtaas/dt/manifest/v1alpha1',
+          id: 'probe-oom',
+          version: '1.0.0',
+          mode: 'one_off',
           lifecycle: { execute: ['/dt/oom.sh'] },
-          items: [
-            {
-              name: 'oom-inline',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: {
-                type: 'inline',
-                files: {
-                  'oom.sh': [
-                    '#!/bin/sh',
-                    'set -e',
-                    'echo "CGROUP_MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)"',
-                    'echo "CGROUP_PIDS_MAX=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo unknown)"',
-                    'awk \'BEGIN { for (i = 0; i < 600000; i++) a[i] = "0123456789abcdef0123456789abcdef" i }\'',
-                    'i=0; while [ $i -lt 48 ]; do sleep 2 & i=$((i + 1)); done',
-                    'wait',
-                  ].join('\n'),
-                },
-              },
-            },
-          ],
         },
-        infrastructure: buildProviderPin('DOCKER', prov, {
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
+        {
+          schema: 'dtaas/dt/asset/v1alpha1',
+          name: 'oom-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: {
+              'oom.sh': [
+                '#!/bin/sh',
+                'set -e',
+                'echo "CGROUP_MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)"',
+                'echo "CGROUP_PIDS_MAX=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo unknown)"',
+                'awk \'BEGIN { for (i = 0; i < 600000; i++) a[i] = "0123456789abcdef0123456789abcdef" i }\'',
+                'i=0; while [ $i -lt 48 ]; do sleep 2 & i=$((i + 1)); done',
+                'wait',
+              ].join('\n'),
+            },
+          },
+        },
+        buildInfrastructurePart(prov, {
           resources: {
             memoryMb: opts.memoryMb ?? 16,
             pidsLimit: opts.pidsLimit ?? 32,
           },
-          timeouts: { stagingTimeoutSec: 30, maxRuntimeSec: 30 },
+          timeouts: { stagingSec: 30, maxRuntimeSec: 30 },
         }),
-      };
-    }
-
-    case 'at-gitlab-oneoff': {
-      return {
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'at-gitlab-oneoff', version: '1.0.0' },
-        assets: {
-          parameters: { stepSec: 1 },
-          ...(opts.withConnections !== false
-            ? {
-                items: [
-                  {
-                    name: 'data-stub',
-                    assetType: 'data',
-                    mode: 'link',
-                    alias: 'data-stub',
-                    store: { type: 'http', uri: `${opts.stubBaseUrl}/data/at` },
-                    ...(opts.dataCredName
-                      ? {
-                          credentialRef: {
-                            scope: 'user',
-                            name: opts.dataCredName,
-                          },
-                        }
-                      : {}),
-                  },
-                ],
-              }
-            : {}),
-        },
-        infrastructure: buildProviderPin('GITLAB_CI', prov ?? 'gitlab-ci', {
-          mode: 'ONE_OFF',
-          timeouts: { maxRuntimeSec: opts.maxRuntimeSec ?? 300 },
-          options: {
-            dtName: opts.gitlabDtName ?? 'at-oneoff',
-            ref: opts.gitlabBranch ?? 'main',
-            runnerTag: opts.gitlabRunnerTag ?? 'docker',
-          },
-        }),
-        ...(opts.withConnections !== false && opts.ceCredName
-          ? {
-              externalServices: [
-                {
-                  alias: 'ce-stub',
-                  serviceType: 'custom',
-                  endpoint: `${opts.stubBaseUrl}/ce/at`,
-                  credentialRef: { scope: 'user', name: opts.ceCredName },
-                },
-              ],
-            }
-          : {}),
-      };
+      ];
     }
 
     default:

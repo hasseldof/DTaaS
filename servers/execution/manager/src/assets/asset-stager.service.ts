@@ -3,8 +3,8 @@ import { AppError } from '../common/errors/app.error.js';
 import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
 import type { SecretPayload } from '../credentials/index.js';
 import type {
-  StagedArtifact,
-  StagedArtifactSource,
+  StagedAsset,
+  StagedAssetSource,
 } from '../dt-configuration/index.js';
 import { ArchiveBudgetTracker } from './asset-archive.builder.js';
 import { ASSET_SOURCES } from './assets.tokens.js';
@@ -23,7 +23,7 @@ import type {
 @Injectable()
 export default class AssetStagerService implements IAssetStager {
   private readonly sources: ReadonlyMap<
-    StagedArtifactSource['kind'],
+    StagedAssetSource['type'],
     IAssetSource
   >;
 
@@ -35,7 +35,7 @@ export default class AssetStagerService implements IAssetStager {
   }
 
   async stageAll(
-    artifacts: readonly StagedArtifact[],
+    artifacts: readonly StagedAsset[],
     credentials: Readonly<Record<string, SecretPayload>>,
     deliver: ArchiveDeliverer,
     options: AssetStagingOptions = {},
@@ -58,13 +58,13 @@ export default class AssetStagerService implements IAssetStager {
       signal: options.signal,
     };
 
-    const grouped = new Map<StagedArtifactSource['kind'], StagedSourceItem[]>();
+    const grouped = new Map<StagedAssetSource['type'], StagedSourceItem[]>();
     artifacts.forEach((artifact, index) => {
       const credential =
         credentials[`staged:${artifact.name}`] ?? credentials[artifact.name];
-      const list = grouped.get(artifact.source.kind) ?? [];
+      const list = grouped.get(artifact.source.type) ?? [];
       list.push({ index, artifact, credential });
-      grouped.set(artifact.source.kind, list);
+      grouped.set(artifact.source.type, list);
     });
 
     const preparedBatches: IPreparedAssetBatch[] = [];
@@ -76,7 +76,7 @@ export default class AssetStagerService implements IAssetStager {
         if (!source) {
           throw new AppError(
             'bad_request',
-            `Unsupported staged asset source kind "${kind}"`,
+            `Unsupported staged asset source type "${kind}"`,
           );
         }
         const batch = await source.prepareBatch(items, batchCtx);

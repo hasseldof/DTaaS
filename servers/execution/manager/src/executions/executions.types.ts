@@ -52,7 +52,7 @@ export type OutcomeReason =
 export interface ExecutionRecord {
   readonly id: string;
   readonly dtId: string;
-  readonly dtVersion: string;
+  readonly dtVersion: string | null;
   readonly ownerType: OwnerType;
   readonly ownerId: string;
   readonly dtConfig: NormalizedDtConfig;
@@ -199,7 +199,7 @@ export interface ExecutionPolicyConfig {
 export interface ExecutionSummaryDto {
   readonly id: string;
   readonly dtId: string;
-  readonly dtVersion: string;
+  readonly dtVersion: string | null;
   readonly status: ExecutionStatus;
   readonly computeProviderId: string;
   readonly computeProviderKind: ProviderKind;

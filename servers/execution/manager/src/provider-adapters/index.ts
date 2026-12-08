@@ -35,10 +35,10 @@ export {
   default as GitLabClient,
   GitLabHttpError,
   GitLabTransportError,
-  type GitLabBridgeResponse,
   type GitLabConnection,
   type GitLabJobResponse,
   type GitLabPipelineResponse,
+  type GitLabProjectResponse,
   type GitLabVariableInput,
   type IGitLabClient,
 } from './gitlab/gitlab.client.js';
@@ -70,8 +70,10 @@ export type {
   StopResult,
 } from './provider-adapters.types.js';
 export {
+  buildGitLabJobSpec,
   buildRuntimeConfigBundle,
   collectLifecycleExecutablePaths,
-  needsDockerRuntimeBundle,
+  hasRuntimeConfigData,
+  type GitLabJobSpec,
   type RuntimeConfigBundle,
 } from './runtime-config.builder.js';

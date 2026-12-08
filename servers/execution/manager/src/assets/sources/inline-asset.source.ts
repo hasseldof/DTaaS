@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { AppError } from '../../common/errors/app.error.js';
-import type { InlineStoreLocator } from '../../dt-configuration/index.js';
+import type { InlineSource } from '../../dt-configuration/index.js';
 import {
   packInlineFiles,
   streamTarToDeliverer,
@@ -14,11 +14,11 @@ import type {
 import type { ArchiveDeliverer } from '../interfaces/asset-stager.interface.js';
 
 @Injectable()
-export default class InlineAssetSource implements IAssetSource<InlineStoreLocator> {
+export default class InlineAssetSource implements IAssetSource<InlineSource> {
   readonly kind = 'inline' as const;
 
   async prepareBatch(
-    items: readonly StagedSourceItem<InlineStoreLocator>[],
+    items: readonly StagedSourceItem<InlineSource>[],
     ctx: AssetBatchContext,
   ): Promise<IPreparedAssetBatch> {
     const byIndex = new Map(items.map((item) => [item.index, item]));
@@ -36,7 +36,7 @@ export default class InlineAssetSource implements IAssetSource<InlineStoreLocato
           packInlineFiles(
             pack,
             entry.artifact.source.files,
-            entry.artifact.mountPath,
+            entry.artifact.targetPath,
             {
               uid: ctx.uid,
               gid: ctx.gid,

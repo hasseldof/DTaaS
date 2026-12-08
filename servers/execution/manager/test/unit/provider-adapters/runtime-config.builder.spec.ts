@@ -2,75 +2,100 @@ import { describe, expect, it } from '@jest/globals';
 import type { ResolvedSecrets } from '../../../src/credentials/index.js';
 import type { NormalizedDtConfig } from '../../../src/dt-configuration/index.js';
 import {
+  buildGitLabJobSpec,
   buildRuntimeConfigBundle,
   collectLifecycleExecutablePaths,
-  needsDockerRuntimeBundle,
+  hasRuntimeConfigData,
 } from '../../../src/provider-adapters/index.js';
 
 function makeConfig(
   overrides: Partial<NormalizedDtConfig> = {},
 ): NormalizedDtConfig {
   return {
-    schemaVersion: '0.1-alpha',
-    metadata: { dtId: 'incubator-twin', version: '1.0.0' },
-    stagedArtifacts: [
+    manifest: {
+      id: 'incubator-twin',
+      version: '1.0.0',
+      mode: 'continuous',
+      workingDir: '/dt',
+      lifecycle: {
+        execute: ['python', '/dt/main.py'],
+        save: ['scripts/save.sh'],
+        terminate: ['/dt/bin/stop'],
+      },
+      parameters: { stepSizeSec: 3.0 },
+    },
+    assets: [
       {
         name: 'code',
-        assetType: 'dt',
-        mountPath: '/dt',
-        source: { kind: 'git', uri: 'https://gitlab.example.org/dt.git' },
-        credentialRef: { scope: 'user', name: 'git-pat' },
+        mode: 'stage',
+        targetPath: '/dt',
+        source: {
+          type: 'git',
+          uri: 'https://gitlab.example.org/dt.git',
+          branch: 'main',
+          credentialRef: { scope: 'user', name: 'git-pat' },
+        },
+        parameters: { stiffness: 2.5 },
+      },
+      {
+        name: 'historical_s3',
+        mode: 'link',
+        source: {
+          type: 's3',
+          uri: 's3://datasets/2026/',
+          credentialRef: { scope: 'user', name: 's3-key' },
+        },
+      },
+      {
+        name: 'linked_git',
+        mode: 'link',
+        source: {
+          type: 'git',
+          uri: 'https://gitlab.example.org/data.git',
+          tag: 'v2.0',
+          subpath: 'cal',
+        },
       },
     ],
-    runtimeConnections: [
-      {
-        alias: 'historical_s3',
-        origin: 'linked_data',
-        kind: 's3',
-        endpoint: 's3://datasets/2026/',
-        credentialRef: { scope: 'user', name: 's3-key' },
+    infrastructure: {
+      image: 'python:3.12-slim',
+      timeouts: {
+        stagingSec: 120,
+        saveSec: 30,
+        terminateSec: 30,
       },
+    },
+    externalServices: [
       {
-        alias: 'timeseries_db',
-        origin: 'external_service',
-        kind: 'influxdb',
+        name: 'timeseries_db',
         endpoint: 'https://influx.lab.example.org:8086',
         config: { org: 'lab' },
         credentialRef: { scope: 'user', name: 'influx-tok' },
       },
+    ],
+    physicalTwins: [
       {
-        alias: 'incubator_box_01',
-        origin: 'physical_twin',
-        kind: 'mqtt',
-        endpoint: 'mqtts://incubator.lab.example.org:8883',
-        config: { targetTempC: 37.5 },
-        credentialRef: { scope: 'user', name: 'pt-auth' },
+        name: 'incubator_box_01',
+        connections: [
+          {
+            via: 'timeseries_db',
+            config: { topics: ['t/1'] },
+          },
+          {
+            endpoint: 'mqtts://incubator.lab.example.org:8883',
+            credentialRef: { scope: 'user', name: 'pt-auth' },
+          },
+        ],
+        parameters: { targetTempC: 37.5 },
       },
     ],
-    runtimeParameters: { stepSizeSec: 3.0 },
-    compute: {
-      platform: 'DOCKER',
-      mode: 'CONTINUOUS',
-      runtimeImage: 'python:3.12-slim',
-      timeouts: {
-        stagingTimeoutSec: 120,
-        maxRuntimeSec: 0,
-        saveTimeoutSec: 30,
-        terminateTimeoutSec: 30,
-      },
-    },
-    lifecycleCommands: {
-      execute: ['python', '/dt/main.py'],
-      save: ['scripts/save.sh'],
-      terminate: ['/dt/bin/stop'],
-    },
-    rawDocument: {},
+    rawDocuments: [],
     ...overrides,
   };
 }
 
 describe('runtime-config.builder', () => {
-  it('builds spec-aligned runtime bundle and strips provider, registry, and Docker staging credentials', () => {
+  it('builds pure DTAAS_RUNTIME_CONFIG (zero staging/provider/registry secrets) and separate DTAAS_JOB_SPEC', () => {
     const config = makeConfig();
     const secrets: ResolvedSecrets = {
       compute_provider: { kind: 'token', token: 'SUPER_SECRET_PROVIDER_TOKEN' },
@@ -80,70 +105,111 @@ describe('runtime-config.builder', () => {
         password: 'SUPER_SECRET_REG_PASSWORD',
       },
       'staged:code': { kind: 'token', token: 'STAGING_GIT_PAT' },
-      'linked_data:historical_s3': {
+      'linked:historical_s3': {
         kind: 'key_pair',
         accessKey: 'AK',
         secretKey: 'SK',
       },
       'external_service:timeseries_db': { kind: 'token', token: 'INFLUX_TOK' },
-      'physical_twin:incubator_box_01': {
+      'physical_twin:incubator_box_01:1': {
         kind: 'basic',
         username: 'dt',
         password: 'PT_PASS',
       },
     };
 
-    const dockerBundle = buildRuntimeConfigBundle('exec-1', config, secrets, {
-      includeStagedAssets: false,
+    const bundle = buildRuntimeConfigBundle('exec-1', config, secrets);
+    expect(bundle.dtId).toBe('incubator-twin');
+    expect(bundle.parameters).toEqual({ stepSizeSec: 3.0 });
+    expect(bundle.assets['code']).toEqual({
+      mode: 'stage',
+      targetPath: '/dt',
+      parameters: { stiffness: 2.5 },
     });
-    expect(dockerBundle.stagedAssets).toEqual([]);
-    expect(dockerBundle.parameters).toEqual({ stepSizeSec: 3.0 });
-    expect(dockerBundle.linkedAssets['historical_s3']).toEqual({
-      storeType: 's3',
+    expect(bundle.assets['historical_s3']).toEqual({
+      mode: 'link',
+      sourceType: 's3',
       uri: 's3://datasets/2026/',
       credential: { kind: 'key_pair', accessKey: 'AK', secretKey: 'SK' },
+      parameters: {},
     });
-    expect(dockerBundle.externalServices['timeseries_db']).toEqual({
-      serviceType: 'influxdb',
+    expect(bundle.assets['linked_git']).toEqual({
+      mode: 'link',
+      sourceType: 'git',
+      uri: 'https://gitlab.example.org/data.git',
+      tag: 'v2.0',
+      subpath: 'cal',
+      parameters: {},
+    });
+    expect(bundle.externalServices['timeseries_db']).toEqual({
       endpoint: 'https://influx.lab.example.org:8086',
       config: { org: 'lab' },
       credential: { kind: 'token', token: 'INFLUX_TOK' },
     });
-    expect(dockerBundle.physicalTwins['incubator_box_01']).toEqual({
-      protocol: 'mqtt',
-      endpoint: 'mqtts://incubator.lab.example.org:8883',
+    expect(bundle.physicalTwins['incubator_box_01']).toEqual({
+      connections: [
+        { via: 'timeseries_db', config: { topics: ['t/1'] } },
+        {
+          endpoint: 'mqtts://incubator.lab.example.org:8883',
+          credential: { kind: 'basic', username: 'dt', password: 'PT_PASS' },
+        },
+      ],
       parameters: { targetTempC: 37.5 },
-      credential: { kind: 'basic', username: 'dt', password: 'PT_PASS' },
     });
 
-    const serializedDocker = JSON.stringify(dockerBundle);
-    expect(serializedDocker).not.toContain('SUPER_SECRET_PROVIDER_TOKEN');
-    expect(serializedDocker).not.toContain('SUPER_SECRET_REG_PASSWORD');
-    expect(serializedDocker).not.toContain('STAGING_GIT_PAT');
+    const serializedBundle = JSON.stringify(bundle);
+    expect(serializedBundle).not.toContain('SUPER_SECRET_PROVIDER_TOKEN');
+    expect(serializedBundle).not.toContain('SUPER_SECRET_REG_PASSWORD');
+    expect(serializedBundle).not.toContain('STAGING_GIT_PAT');
 
-    const gitlabBundle = buildRuntimeConfigBundle('exec-1', config, secrets, {
-      includeStagedAssets: true,
-    });
-    expect(gitlabBundle.stagedAssets).toHaveLength(1);
-    expect(gitlabBundle.stagedAssets[0]).toMatchObject({
+    const jobSpec = buildGitLabJobSpec(config, secrets);
+    expect(jobSpec.dtId).toBe('incubator-twin');
+    expect(jobSpec.workingDir).toBe('/dt');
+    expect(jobSpec.lifecycle.execute).toEqual(['python', '/dt/main.py']);
+    expect(jobSpec.staged).toHaveLength(1);
+    expect(jobSpec.staged[0]).toMatchObject({
       name: 'code',
-      mountPath: '/dt',
+      targetPath: '/dt',
+      source: {
+        type: 'git',
+        uri: 'https://gitlab.example.org/dt.git',
+        branch: 'main',
+      },
       credential: { kind: 'token', token: 'STAGING_GIT_PAT' },
     });
-    expect(JSON.stringify(gitlabBundle)).not.toContain(
+    expect(JSON.stringify(jobSpec)).not.toContain(
       'SUPER_SECRET_PROVIDER_TOKEN',
     );
   });
 
-  it('computes needsDockerRuntimeBundle and lifecycle executable paths', () => {
-    expect(needsDockerRuntimeBundle(makeConfig())).toBe(true);
+  it('computes hasRuntimeConfigData and lifecycle executable paths', () => {
+    expect(hasRuntimeConfigData(makeConfig())).toBe(true);
     expect(
-      needsDockerRuntimeBundle(
-        makeConfig({ runtimeConnections: [], runtimeParameters: {} }),
+      hasRuntimeConfigData(
+        makeConfig({
+          manifest: {
+            id: 'bare',
+            version: null,
+            mode: 'one_off',
+            lifecycle: { execute: ['/dt/run.sh'] },
+          },
+          assets: [
+            {
+              name: 'plain',
+              mode: 'stage',
+              targetPath: '/dt',
+              source: { type: 'inline', files: { 'run.sh': 'echo ok' } },
+            },
+          ],
+          externalServices: [],
+          physicalTwins: [],
+        }),
       ),
     ).toBe(false);
 
     const execPaths = collectLifecycleExecutablePaths(makeConfig(), '/dt');
-    expect(execPaths).toEqual(new Set(['/dt/scripts/save.sh', '/dt/bin/stop']));
+    expect(execPaths).toEqual(
+      new Set(['/dt/main.py', '/dt/scripts/save.sh', '/dt/bin/stop']),
+    );
   });
 });

@@ -136,16 +136,16 @@ export default class ExecutionReconciler {
     view: ExecutionView,
     kind: ExecutionActionKind,
   ): number {
-    const timeouts = view.execution.dtConfig.compute.timeouts;
+    const timeouts = view.execution.dtConfig.infrastructure.timeouts;
     const execCfg = this.config.getExecutions();
     const margin = 30;
     switch (kind) {
       case 'provision':
-        return timeouts.stagingTimeoutSec + margin;
+        return timeouts.stagingSec + margin;
       case 'save':
-        return timeouts.saveTimeoutSec + margin;
+        return timeouts.saveSec + margin;
       case 'terminate':
-        return timeouts.terminateTimeoutSec + margin;
+        return timeouts.terminateSec + margin;
       case 'stop':
         return (
           execCfg.dockerDefaultStopTimeoutSec +

@@ -11,9 +11,10 @@ import {
   extractNormalizedUriHost,
   normalizeRegistryHost,
 } from '../common/utils/host-normalizer.js';
-import type {
-  CredentialRef,
-  NormalizedDtConfig,
+import {
+  type CredentialRef,
+  isDirectPhysicalTwinConnection,
+  type NormalizedDtConfig,
 } from '../dt-configuration/index.js';
 import {
   CredentialUnavailableError,
@@ -48,43 +49,53 @@ function collectConfigCredentialRequests(
 ): RequiredCredentialRequest[] {
   const requests: RequiredCredentialRequest[] = [];
 
-  if (config.compute.imagePullCredentialRef && config.compute.runtimeImage) {
+  if (config.infrastructure.imagePullCredentialRef) {
     requests.push({
       bindingKey: 'image_registry',
-      ref: config.compute.imagePullCredentialRef,
+      ref: config.infrastructure.imagePullCredentialRef,
       expectedDomain: 'container_registry',
-      expectedHost: normalizeRegistryHost(config.compute.runtimeImage),
+      expectedHost: normalizeRegistryHost(config.infrastructure.image),
     });
   }
 
-  for (const artifact of config.stagedArtifacts) {
-    if (!artifact.credentialRef) continue;
+  for (const asset of config.assets) {
+    if (asset.mode === 'stage') {
+      if (asset.source.type !== 'git' || !asset.source.credentialRef) continue;
+      requests.push({
+        bindingKey: `staged:${asset.name}`,
+        ref: asset.source.credentialRef,
+        expectedDomain: 'asset_store',
+        expectedHost: extractNormalizedUriHost(asset.source.uri, 'asset_store'),
+      });
+    } else if (asset.source.credentialRef) {
+      requests.push({
+        bindingKey: `linked:${asset.name}`,
+        ref: asset.source.credentialRef,
+        expectedDomain: 'asset_store',
+        expectedHost: extractNormalizedUriHost(asset.source.uri, 'asset_store'),
+      });
+    }
+  }
+
+  for (const svc of config.externalServices) {
+    if (!svc.credentialRef) continue;
     requests.push({
-      bindingKey: `staged:${artifact.name}`,
-      ref: artifact.credentialRef,
-      expectedDomain: 'asset_store',
-      expectedHost:
-        artifact.source.kind === 'git'
-          ? extractNormalizedUriHost(artifact.source.uri, 'asset_store')
-          : undefined,
+      bindingKey: `external_service:${svc.name}`,
+      ref: svc.credentialRef,
+      expectedDomain: 'external_service',
+      expectedHost: extractNormalizedUriHost(svc.endpoint, 'external_service'),
     });
   }
 
-  for (const conn of config.runtimeConnections) {
-    if (!conn.credentialRef) continue;
-    const expectedDomain: CredentialDomain =
-      conn.origin === 'linked_data'
-        ? 'asset_store'
-        : conn.origin === 'external_service'
-          ? 'external_service'
-          : 'physical_twin';
-    requests.push({
-      bindingKey: `${conn.origin}:${conn.alias}`,
-      ref: conn.credentialRef,
-      expectedDomain,
-      expectedHost: conn.endpoint
-        ? extractNormalizedUriHost(conn.endpoint, expectedDomain)
-        : undefined,
+  for (const pt of config.physicalTwins) {
+    pt.connections?.forEach((conn, connIndex) => {
+      if (!isDirectPhysicalTwinConnection(conn) || !conn.credentialRef) return;
+      requests.push({
+        bindingKey: `physical_twin:${pt.name}:${connIndex}`,
+        ref: conn.credentialRef,
+        expectedDomain: 'physical_twin',
+        expectedHost: extractNormalizedUriHost(conn.endpoint, 'physical_twin'),
+      });
     });
   }
 

@@ -1,10 +1,13 @@
 import { AppError } from '../../common/errors/app.error.js';
-import type { NormalizedDtConfig } from '../../dt-configuration/index.js';
+import {
+  type NormalizedDtConfig,
+  requiresNetworkEgress,
+} from '../../dt-configuration/index.js';
 import type {
   ComputeProviderSnapshot,
   DockerProviderConfig,
 } from '../../provider-registry/index.js';
-import { needsDockerRuntimeBundle } from '../runtime-config.builder.js';
+import { hasRuntimeConfigData } from '../runtime-config.builder.js';
 
 const NON_ROOT_UID_GID_REGEX = /^([1-9][0-9]*):([1-9][0-9]*)$/;
 const MIB = 1024 * 1024;
@@ -28,7 +31,7 @@ export interface BuiltContainerCreateOptions {
   readonly name: string;
   readonly Image: string;
   readonly User: string;
-  readonly WorkingDir: string;
+  readonly WorkingDir?: string;
   readonly Entrypoint: string[];
   readonly Cmd: string[];
   readonly Env: string[];
@@ -68,9 +71,10 @@ export function parseNonRootUser(rawUser?: string): ParsedNonRootUser {
   };
 }
 
-export function resolveWorkingDir(config: NormalizedDtConfig): string {
-  const dtArtifact = config.stagedArtifacts.find((a) => a.assetType === 'dt');
-  return dtArtifact ? dtArtifact.mountPath : '/dt';
+export function resolveWorkingDir(
+  config: NormalizedDtConfig,
+): string | undefined {
+  return config.manifest.workingDir;
 }
 
 export function wrapWithReadyGate(executeCmd: readonly string[]): {
@@ -103,7 +107,7 @@ export function buildNetworkCreateOptions(
   return {
     Name: executionNetworkName(executionId),
     Driver: 'bridge',
-    Internal: config.runtimeConnections.length === 0,
+    Internal: !requiresNetworkEgress(config),
     Labels: {
       'dtaas.managed': 'true',
       'dtaas.execution-id': executionId,
@@ -118,37 +122,41 @@ export function buildContainerCreateOptions(
 ): BuiltContainerCreateOptions {
   const dockerCfg = snapshot.config as DockerProviderConfig;
   const { user, uid, gid } = parseNonRootUser(dockerCfg.defaultUser);
-  const executeCmd = config.lifecycleCommands?.execute ?? [];
-  if (!config.compute.runtimeImage || executeCmd.length === 0) {
+  const executeCmd = config.manifest.lifecycle.execute;
+  if (!config.infrastructure.image || executeCmd.length === 0) {
     throw new AppError(
       'bad_request',
-      'Docker execution requires runtimeImage and lifecycleCommands.execute',
+      'Docker execution requires infrastructure.image and manifest.lifecycle.execute',
     );
   }
 
-  const withRuntimeBundle = needsDockerRuntimeBundle(config);
+  const withRuntimeBundle = hasRuntimeConfigData(config);
   const commandSpec = withRuntimeBundle
     ? wrapWithReadyGate(executeCmd)
     : { Entrypoint: [executeCmd[0]], Cmd: executeCmd.slice(1) };
 
   const env = [`DTAAS_EXECUTION_ID=${executionId}`];
   if (withRuntimeBundle) {
-    env.push('DTAAS_RUNTIME_CONFIG=/run/dt-runtime/connections.json');
+    env.push('DTAAS_RUNTIME_CONFIG=/run/dt-runtime/runtime-config.json');
   }
 
   const defaults = snapshot.capabilities.defaultLimits;
-  const cpuCores = config.compute.resources?.cpuCores ?? defaults?.cpuCores;
-  const memoryMb = config.compute.resources?.memoryMb ?? defaults?.memoryMb;
+  const cpuCores =
+    config.infrastructure.resources?.cpuCores ?? defaults?.cpuCores;
+  const memoryMb =
+    config.infrastructure.resources?.memoryMb ?? defaults?.memoryMb;
   const pidsLimit =
-    config.compute.resources?.pidsLimit ??
+    config.infrastructure.resources?.pidsLimit ??
     defaults?.pidsLimit ??
     DEFAULT_PIDS_LIMIT;
 
+  const workingDir = resolveWorkingDir(config);
+
   return {
     name: executionContainerName(executionId),
-    Image: config.compute.runtimeImage,
+    Image: config.infrastructure.image,
     User: user,
-    WorkingDir: resolveWorkingDir(config),
+    ...(workingDir !== undefined ? { WorkingDir: workingDir } : {}),
     Entrypoint: commandSpec.Entrypoint,
     Cmd: commandSpec.Cmd,
     Env: env,

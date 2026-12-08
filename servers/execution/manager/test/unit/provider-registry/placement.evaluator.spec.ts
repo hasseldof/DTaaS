@@ -1,8 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
-import type { ComputeSpec } from '../../../src/dt-configuration/index.js';
 import {
   type ComputeProviderRecord,
   evaluatePlacement,
+  type PlacementRequest,
 } from '../../../src/provider-registry/index.js';
 
 function makeProvider(
@@ -32,18 +32,23 @@ function makeProvider(
   };
 }
 
-function makeComputeSpec(overrides: Partial<ComputeSpec> = {}): ComputeSpec {
+function makePlacementRequest(
+  overrides: {
+    mode?: PlacementRequest['mode'];
+    infrastructure?: Partial<PlacementRequest['infrastructure']>;
+  } = {},
+): PlacementRequest {
   return {
-    platform: 'ANY_CONTAINER',
-    mode: 'ONE_OFF',
-    runtimeImage: 'alpine:3.21',
-    timeouts: {
-      stagingTimeoutSec: 300,
-      maxRuntimeSec: 0,
-      saveTimeoutSec: 120,
-      terminateTimeoutSec: 60,
+    mode: overrides.mode ?? 'one_off',
+    infrastructure: {
+      image: 'alpine:3.21',
+      timeouts: {
+        stagingSec: 300,
+        saveSec: 120,
+        terminateSec: 60,
+      },
+      ...overrides.infrastructure,
     },
-    ...overrides,
   };
 }
 
@@ -79,16 +84,14 @@ describe('evaluatePlacement', () => {
       priority: 5,
     });
 
-    // user scope beats higher priority platform
     expect(
-      evaluatePlacement(alice, [platHigh, userLow], makeComputeSpec()).id,
+      evaluatePlacement(alice, [platHigh, userLow], makePlacementRequest()).id,
     ).toBe('u-1');
-    // higher priority user wins, then name ASC
     expect(
       evaluatePlacement(
         alice,
         [userLow, userHigh, userHighAlpha],
-        makeComputeSpec(),
+        makePlacementRequest(),
       ).id,
     ).toBe('u-3');
   });
@@ -114,12 +117,14 @@ describe('evaluatePlacement', () => {
     const selected = evaluatePlacement(
       alice,
       [std, gpu, deletingGpu],
-      makeComputeSpec({ resources: { gpuCount: 1, memoryMb: 2048 } }),
+      makePlacementRequest({
+        infrastructure: { resources: { gpuCount: 1, memoryMb: 2048 } },
+      }),
     );
     expect(selected.id).toBe('gpu');
   });
 
-  it('enforces NF6 anti-enumeration on out-of-scope pins and reports FR3 incompatibility diagnostics', () => {
+  it('enforces NF6 anti-enumeration on out-of-scope pins and rejects continuous/pullCred on gitlab without rejecting maxRuntimeSec', () => {
     const bobDocker = makeProvider({
       id: 'bob-id',
       name: 'bob-docker',
@@ -139,8 +144,8 @@ describe('evaluatePlacement', () => {
       evaluatePlacement(
         alice,
         [bobDocker],
-        makeComputeSpec({
-          providerPin: { kind: 'id', computeProviderId: 'bob-id' },
+        makePlacementRequest({
+          infrastructure: { provider: { scope: 'user', name: 'bob-docker' } },
         }),
       ),
     ).toThrow(/unavailable or not found/i);
@@ -149,19 +154,35 @@ describe('evaluatePlacement', () => {
       evaluatePlacement(
         alice,
         [gitlab],
-        makeComputeSpec({
-          platform: 'GITLAB_CI',
-          mode: 'CONTINUOUS',
-          providerPin: { kind: 'name', scope: 'platform', name: 'gitlab-ci' },
-          timeouts: {
-            stagingTimeoutSec: 300,
-            maxRuntimeSec: 7200,
-            saveTimeoutSec: 120,
-            terminateTimeoutSec: 60,
+        makePlacementRequest({
+          mode: 'continuous',
+          infrastructure: {
+            provider: { scope: 'platform', name: 'gitlab-ci' },
+            imagePullCredentialRef: { scope: 'user', name: 'reg-auth' },
           },
         }),
       ),
-    ).toThrow(/continuous mode is not supported.*maxRuntimeSec exceeds/i);
+    ).toThrow(/continuous mode is not supported.*pull credentials/i);
+
+    // maxRuntimeSec is a maximum cutoff, not a minimum required duration — placement accepts it
+    expect(
+      evaluatePlacement(
+        alice,
+        [gitlab],
+        makePlacementRequest({
+          mode: 'one_off',
+          infrastructure: {
+            provider: { scope: 'platform', name: 'gitlab-ci' },
+            timeouts: {
+              stagingSec: 300,
+              maxRuntimeSec: 7200,
+              saveSec: 120,
+              terminateSec: 60,
+            },
+          },
+        }),
+      ).id,
+    ).toBe('gl-id');
   });
 
   it('returns per-provider rejection diagnostics on automatic placement failure without leaking invisible providers', () => {
@@ -189,9 +210,11 @@ describe('evaluatePlacement', () => {
       evaluatePlacement(
         alice,
         [bobGpu, cpuOnly, armHost],
-        makeComputeSpec({
-          arch: 'amd64',
-          resources: { gpuCount: 1 },
+        makePlacementRequest({
+          infrastructure: {
+            arch: 'amd64',
+            resources: { gpuCount: 1 },
+          },
         }),
       );
     } catch (error: unknown) {

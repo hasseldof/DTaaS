@@ -8,6 +8,7 @@ import type { AssetBatchContext } from '../../../src/assets/interfaces/asset-sou
 import GitAssetSource from '../../../src/assets/sources/git-asset.source.js';
 import {
   buildGitAuthEnv,
+  resolveGitRefspec,
   scrubGitSecrets,
   type GitExecFn,
 } from '../../../src/assets/sources/git-cli.utils.js';
@@ -51,6 +52,17 @@ async function listTarEntries(readable: Readable): Promise<string[]> {
 }
 
 describe('GitAssetSource & git-cli.utils', () => {
+  it('resolves explicit branch/tag/commit refspecs unambiguously', () => {
+    expect(resolveGitRefspec({ branch: 'main' })).toBe('refs/heads/main');
+    expect(resolveGitRefspec({ tag: 'v1.0.0' })).toBe('refs/tags/v1.0.0');
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    expect(resolveGitRefspec({ commit: sha })).toBe(sha);
+    expect(resolveGitRefspec({})).toBe('HEAD');
+    expect(() => resolveGitRefspec({ branch: 'main', tag: 'main' })).toThrow(
+      /at most one/i,
+    );
+  });
+
   it('rejects non-HTTPS or option-injected URIs and scrubs tokens and basic headers', async () => {
     const source = new GitAssetSource(makeConfig());
     for (const uri of [
@@ -66,9 +78,9 @@ describe('GitAssetSource & git-cli.utils', () => {
               index: 0,
               artifact: {
                 name: 'bad',
-                assetType: 'dt',
-                mountPath: '/dt',
-                source: { kind: 'git', uri },
+                mode: 'stage',
+                targetPath: '/dt',
+                source: { type: 'git', uri },
               },
             },
           ],
@@ -107,7 +119,7 @@ describe('GitAssetSource & git-cli.utils', () => {
     );
   });
 
-  it('deduplicates clones per (uri, ref, credentialRef), supports 40-char SHA & sparse paths, forwards AbortSignal, and disposes temp dirs', async () => {
+  it('deduplicates clones per (uri, selector, credentialRef), supports 40-char SHA & sparse paths, forwards AbortSignal, and disposes temp dirs', async () => {
     const invocations: Array<{
       args: readonly string[];
       hasSignal: boolean;
@@ -130,12 +142,6 @@ describe('GitAssetSource & git-cli.utils', () => {
         writeFileSync(path.join(dir, 'models', 'm.py'), 'print(1)\n');
         writeFileSync(path.join(dir, 'tools', 'exec.sh'), 'echo ok\n');
       }
-      if (args[0] === 'clone') {
-        const dir = args[args.length - 1];
-        createdDirs.push(dir);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(path.join(dir, 'run.py'), 'print(2)\n');
-      }
       if (args.includes('ls-files')) {
         return { stdout: '100755 hash 0\ttools/exec.sh\0', stderr: '' };
       }
@@ -152,14 +158,14 @@ describe('GitAssetSource & git-cli.utils', () => {
           index: 0,
           artifact: {
             name: 'model',
-            assetType: 'model',
-            mountPath: '/dt/model',
-            credentialRef: { scope: 'user', name: 'git-token' },
+            mode: 'stage',
+            targetPath: '/dt/model',
             source: {
-              kind: 'git',
+              type: 'git',
               uri: 'https://gitlab.example.org/repo.git',
-              ref: sha,
+              commit: sha,
               subpath: 'models',
+              credentialRef: { scope: 'user', name: 'git-token' },
             },
           },
           credential: { kind: 'token', token: 'tok' },
@@ -168,14 +174,14 @@ describe('GitAssetSource & git-cli.utils', () => {
           index: 1,
           artifact: {
             name: 'tool',
-            assetType: 'tool',
-            mountPath: '/dt/tools',
-            credentialRef: { scope: 'user', name: 'git-token' },
+            mode: 'stage',
+            targetPath: '/dt/tools',
             source: {
-              kind: 'git',
+              type: 'git',
               uri: 'https://gitlab.example.org/repo.git',
-              ref: sha,
+              commit: sha,
               subpath: 'tools',
+              credentialRef: { scope: 'user', name: 'git-token' },
             },
           },
           credential: { kind: 'token', token: 'tok' },
@@ -208,13 +214,17 @@ describe('GitAssetSource & git-cli.utils', () => {
     expect(existsSync(createdDirs[0])).toBe(false);
   });
 
-  it('cleans up temp dir if git clone fails mid-batch', async () => {
+  it('cleans up temp dir if git fetch fails mid-batch', async () => {
     const dirs: string[] = [];
     const failingGit: GitExecFn = async (args) => {
-      if (args[0] === 'clone') {
-        dirs.push(args[args.length - 1]);
+      if (args[0] === 'init') {
+        dirs.push(args[1]);
+        return { stdout: '', stderr: '' };
       }
-      throw new Error('fatal: auth failed for glpat-xyz');
+      if (args.includes('fetch')) {
+        throw new Error('fatal: auth failed for glpat-xyz');
+      }
+      return { stdout: '', stderr: '' };
     };
     const source = new GitAssetSource(makeConfig(), failingGit);
     await expect(
@@ -224,10 +234,10 @@ describe('GitAssetSource & git-cli.utils', () => {
             index: 0,
             artifact: {
               name: 'dt',
-              assetType: 'dt',
-              mountPath: '/dt',
+              mode: 'stage',
+              targetPath: '/dt',
               source: {
-                kind: 'git',
+                type: 'git',
                 uri: 'https://gitlab.example.org/repo.git',
               },
             },
@@ -242,12 +252,12 @@ describe('GitAssetSource & git-cli.utils', () => {
     expect(existsSync(dirs[0])).toBe(false);
   });
 
-  it('isolates clones when items on the same (uri, ref) use different or absent credentials', async () => {
-    const cloneAuthHeaders: Array<string | undefined> = [];
+  it('isolates clones when items on the same (uri, branch) use different or absent credentials', async () => {
+    const authHeaders: Array<string | undefined> = [];
     const fakeGit: GitExecFn = async (args, env) => {
-      if (args[0] === 'clone') {
-        cloneAuthHeaders.push(env.GIT_CONFIG_VALUE_1);
-        const dir = args[args.length - 1];
+      if (args[0] === 'init') {
+        authHeaders.push(env.GIT_CONFIG_VALUE_1);
+        const dir = args[1];
         mkdirSync(path.join(dir, 'pub'), { recursive: true });
         mkdirSync(path.join(dir, 'priv'), { recursive: true });
         writeFileSync(path.join(dir, 'pub', 'a.txt'), 'a');
@@ -263,12 +273,12 @@ describe('GitAssetSource & git-cli.utils', () => {
           index: 0,
           artifact: {
             name: 'public-part',
-            assetType: 'model',
-            mountPath: '/dt/pub',
+            mode: 'stage',
+            targetPath: '/dt/pub',
             source: {
-              kind: 'git',
+              type: 'git',
               uri: 'https://gitlab.example.org/repo.git',
-              ref: 'main',
+              branch: 'main',
               subpath: 'pub',
             },
           },
@@ -277,14 +287,14 @@ describe('GitAssetSource & git-cli.utils', () => {
           index: 1,
           artifact: {
             name: 'private-part',
-            assetType: 'tool',
-            mountPath: '/dt/priv',
-            credentialRef: { scope: 'user', name: 'token-b' },
+            mode: 'stage',
+            targetPath: '/dt/priv',
             source: {
-              kind: 'git',
+              type: 'git',
               uri: 'https://gitlab.example.org/repo.git',
-              ref: 'main',
+              branch: 'main',
               subpath: 'priv',
+              credentialRef: { scope: 'user', name: 'token-b' },
             },
           },
           credential: { kind: 'token', token: 'secret-b' },
@@ -293,17 +303,17 @@ describe('GitAssetSource & git-cli.utils', () => {
       makeBatchCtx(),
     );
 
-    expect(cloneAuthHeaders).toHaveLength(2);
-    expect(cloneAuthHeaders[0]).toBeUndefined();
-    expect(cloneAuthHeaders[1]).toContain('Authorization: Basic ');
+    expect(authHeaders).toHaveLength(2);
+    expect(authHeaders[0]).toBeUndefined();
+    expect(authHeaders[1]).toContain('Authorization: Basic ');
     await batch.dispose();
   });
 
   it('fails eagerly in prepareBatch and cleans up temp dir when a requested subpath is missing', async () => {
     const createdDirs: string[] = [];
     const fakeGit: GitExecFn = async (args) => {
-      if (args[0] === 'clone') {
-        const dir = args[args.length - 1];
+      if (args[0] === 'init') {
+        const dir = args[1];
         createdDirs.push(dir);
         mkdirSync(dir, { recursive: true });
         writeFileSync(path.join(dir, 'README.md'), 'hi');
@@ -319,10 +329,10 @@ describe('GitAssetSource & git-cli.utils', () => {
             index: 0,
             artifact: {
               name: 'missing',
-              assetType: 'model',
-              mountPath: '/dt/model',
+              mode: 'stage',
+              targetPath: '/dt/model',
               source: {
-                kind: 'git',
+                type: 'git',
                 uri: 'https://gitlab.example.org/repo.git',
                 subpath: 'nonexistent/dir',
               },

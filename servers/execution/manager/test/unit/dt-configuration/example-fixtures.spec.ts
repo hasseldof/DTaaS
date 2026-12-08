@@ -1,11 +1,15 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from '@jest/globals';
-import { DtConfigurationInterpreter } from '../../../src/dt-configuration/index.js';
+import {
+  DtConfigurationInterpreter,
+  getLinkedAssets,
+  getStagedAssets,
+} from '../../../src/dt-configuration/index.js';
 
 const EXAMPLES_DIR = path.resolve(process.cwd(), 'examples', 'dt-configs');
 
-describe('Canonical 0.1-alpha DT configuration examples', () => {
+describe('Canonical dtaas/dt/*/v1alpha1 DT configuration examples', () => {
   const interpreter = new DtConfigurationInterpreter();
   const exampleFiles = readdirSync(EXAMPLES_DIR)
     .filter((name) => name.endsWith('.yaml'))
@@ -23,47 +27,41 @@ describe('Canonical 0.1-alpha DT configuration examples', () => {
   it.each(exampleFiles)('validates %s cleanly', (filename) => {
     const raw = readFileSync(path.join(EXAMPLES_DIR, filename), 'utf8');
     const normalized = interpreter.interpret(raw);
-    expect(normalized.schemaVersion).toBe('0.1-alpha');
-    expect(normalized.metadata.dtId.length).toBeGreaterThan(0);
+    expect(normalized.manifest.id.length).toBeGreaterThan(0);
+    expect(normalized.infrastructure.image).toBe('alpine:3.21');
 
     if (filename === 'docker-oneoff-inline.yaml') {
-      expect(normalized.compute.platform).toBe('DOCKER');
-      expect(normalized.compute.mode).toBe('ONE_OFF');
-      expect(normalized.stagedArtifacts).toHaveLength(1);
-      expect(normalized.lifecycleCommands?.execute).toEqual([
+      expect(normalized.manifest.mode).toBe('one_off');
+      expect(getStagedAssets(normalized)).toHaveLength(1);
+      expect(normalized.manifest.lifecycle.execute).toEqual([
         '/dt/lifecycle/execute',
       ]);
     } else if (filename === 'docker-oneoff-git-connected.yaml') {
-      expect(normalized.compute.platform).toBe('DOCKER');
-      expect(normalized.compute.mode).toBe('ONE_OFF');
-      expect(normalized.stagedArtifacts).toHaveLength(1);
-      expect(normalized.stagedArtifacts[0]?.source).toMatchObject({
-        kind: 'git',
-        ref: 'v1.0.0',
+      expect(normalized.manifest.mode).toBe('one_off');
+      expect(getStagedAssets(normalized)).toHaveLength(1);
+      expect(getStagedAssets(normalized)[0]?.source).toMatchObject({
+        type: 'git',
+        tag: 'v1.0.0',
         subpath: 'subpath-dt',
       });
-      expect(normalized.runtimeConnections.map((c) => c.origin)).toEqual(
-        expect.arrayContaining([
-          'linked_data',
-          'external_service',
-          'physical_twin',
-        ]),
-      );
+      expect(getLinkedAssets(normalized)).toHaveLength(1);
+      expect(normalized.externalServices).toHaveLength(1);
+      expect(normalized.physicalTwins).toHaveLength(1);
     } else if (filename === 'docker-continuous-lifecycle.yaml') {
-      expect(normalized.compute.platform).toBe('DOCKER');
-      expect(normalized.compute.mode).toBe('CONTINUOUS');
-      expect(normalized.lifecycleCommands).toEqual({
+      expect(normalized.manifest.mode).toBe('continuous');
+      expect(normalized.manifest.lifecycle).toEqual({
         execute: ['/dt/lifecycle/execute'],
         save: ['/dt/lifecycle/save'],
         terminate: ['/dt/lifecycle/terminate'],
       });
     } else if (filename === 'gitlab-oneoff.yaml') {
-      expect(normalized.compute.platform).toBe('GITLAB_CI');
-      expect(normalized.compute.mode).toBe('ONE_OFF');
-      expect(normalized.compute.gitlabOptions?.dtName).toBe(
-        'mass-spring-damper',
-      );
-      expect(normalized.compute.timeouts.maxRuntimeSec).toBe(300);
+      expect(normalized.manifest.mode).toBe('one_off');
+      expect(normalized.manifest.id).toBe('mass-spring-damper');
+      expect(normalized.infrastructure.provider).toEqual({
+        scope: 'user',
+        name: 'alice-gitlab',
+      });
+      expect(normalized.infrastructure.timeouts.maxRuntimeSec).toBe(300);
     }
   });
 });

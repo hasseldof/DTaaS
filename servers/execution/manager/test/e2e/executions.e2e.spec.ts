@@ -36,27 +36,25 @@ import InMemoryExecutionRepository from '../support/in-memory-execution.reposito
 import InMemoryJobQueue from '../support/in-memory-job.queue.js';
 
 const DT_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: e2e-twin
-  version: "1.0.0"
-assets:
-  items:
-    - name: main
-      assetType: dt
-      mode: stage
-      mountPath: /dt
-      store:
-        type: inline
-        files:
-          run.sh: "echo hello"
-  lifecycle:
-    execute: ["/dt/run.sh"]
-    save: ["/dt/save.sh"]
-infrastructure:
-  platform: DOCKER
-  mode: CONTINUOUS
-  runtimeImage: alpine:3.20
+schema: dtaas/dt/manifest/v1alpha1
+id: e2e-twin
+version: "1.0.0"
+mode: continuous
+lifecycle:
+  execute: ["/dt/run.sh"]
+  save: ["/dt/save.sh"]
+---
+schema: dtaas/dt/asset/v1alpha1
+name: main
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    run.sh: "echo hello"
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+image: alpine:3.20
 `.trim();
 
 describe('Executions & OpenAPI (e2e)', () => {

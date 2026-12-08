@@ -1,19 +1,210 @@
-# Reference reusable DTaaS parent GitLab CI pipeline for Execution Manager (Option A)
-# Triggers dt-child.gitlab-ci.yml as a downstream child pipeline and forwards all
-# Execution Manager pipeline variables (DTAAS_EXECUTION_ID, DTName, RunnerTag,
-# DTAAS_RUNTIME_CONFIG).
+# Shared DTaaS Execution Manager GitLab CI pipeline (single-file, single-job)
 #
-# Required project setting on GitLab 17.7+:
-#   Settings -> CI/CD -> Variables -> Minimum role to use pipeline variables: Developer (or Maintainer for API triggers)
+# Deploy once (e.g. execms/runner.gitlab-ci.yml in a shared repo referenced via
+# each user project's ci_config_path = execms/runner.gitlab-ci.yml@<group>/<common>:main,
+# or directly as .gitlab-ci.yml in a private runner project).
+#
+# Required GitLab 17.7+ project setting:
+#   Settings -> CI/CD -> Variables -> Minimum role to use pipeline variables:
+#   allow the registered compute-provider token's role.
 
 stages:
-  - trigger
+  - execute
 
-trigger_dt:
-  stage: trigger
-  trigger:
-    include:
-      - local: dt-child.gitlab-ci.yml
-    strategy: depend
-    forward:
-      pipeline_variables: true
+variables:
+  GIT_STRATEGY: none
+
+.dtaas_execute:
+  stage: execute
+  image:
+    name: "${DTAAS_IMAGE}"
+    entrypoint: [""]
+  script:
+    - |
+      set -eu
+      NEED_GIT=0
+      if grep -q '"type"[[:space:]]*:[[:space:]]*"git"' "${DTAAS_JOB_SPEC}"; then NEED_GIT=1; fi
+      PKGS=""
+      command -v python3 >/dev/null 2>&1 || PKGS="${PKGS} python3"
+      if [ "${NEED_GIT}" = "1" ]; then
+        command -v git >/dev/null 2>&1 || PKGS="${PKGS} git ca-certificates"
+      fi
+      if [ -n "${PKGS}" ]; then
+        if command -v apk >/dev/null 2>&1; then
+          apk add --no-cache ${PKGS}
+        elif command -v apt-get >/dev/null 2>&1; then
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ${PKGS}
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf install -y -q ${PKGS}
+        else
+          echo "ExecMS GitLab runner requires python3 (and git for git-staged assets) in ${DTAAS_IMAGE}" >&2
+          exit 1
+        fi
+      fi
+      exec python3 - <<'PY'
+      import base64, json, os, shutil, stat, subprocess, tempfile
+
+      spec_path = os.environ["DTAAS_JOB_SPEC"]
+      with open(spec_path, "r", encoding="utf-8") as f:
+          spec = json.load(f)
+
+      staged = spec.get("staged", [])
+      groups = {}
+      for idx, item in enumerate(staged):
+          src = item["source"]
+          if src["type"] == "git":
+              key = (
+                  src["uri"],
+                  src.get("branch"),
+                  src.get("tag"),
+                  src.get("commit"),
+                  json.dumps(item.get("credential"), sort_keys=True),
+              )
+              groups.setdefault(key, []).append((idx, item))
+
+      tmp_dirs = []
+      repo_by_idx = {}
+      try:
+          for (_, branch, tag, commit, _), entries in groups.items():
+              first = entries[0][1]
+              uri = first["source"]["uri"]
+              cred = first.get("credential")
+              repo_dir = tempfile.mkdtemp(prefix="dtaas-git-")
+              tmp_dirs.append(repo_dir)
+              env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+              cfgs = [("core.autocrlf", "false")]
+              if cred:
+                  pair = (
+                      f"oauth2:{cred['token']}"
+                      if cred["kind"] == "token"
+                      else f"{cred['username']}:{cred['password']}"
+                  )
+                  b64 = base64.b64encode(pair.encode()).decode()
+                  cfgs.append(("http.extraHeader", f"Authorization: Basic {b64}"))
+              env["GIT_CONFIG_COUNT"] = str(len(cfgs))
+              for i, (k, v) in enumerate(cfgs):
+                  env[f"GIT_CONFIG_KEY_{i}"] = k
+                  env[f"GIT_CONFIG_VALUE_{i}"] = v
+              refspec = (
+                  f"refs/heads/{branch}"
+                  if branch
+                  else (f"refs/tags/{tag}" if tag else (commit or "HEAD"))
+              )
+              subprocess.run(["git", "init", "-q", repo_dir], env=env, check=True)
+              subprocess.run(
+                  ["git", "-C", repo_dir, "remote", "add", "origin", "--", uri],
+                  env=env,
+                  check=True,
+              )
+              subpaths = [e[1]["source"].get("subpath") for e in entries]
+              sparse = all(subpaths)
+              fetch_cmd = ["git", "-C", repo_dir, "fetch", "--depth", "1"]
+              if sparse:
+                  res = subprocess.run(
+                      [*fetch_cmd, "--filter=blob:none", "origin", refspec],
+                      env=env,
+                  )
+                  if res.returncode != 0:
+                      subprocess.run(
+                          [*fetch_cmd, "origin", refspec], env=env, check=True
+                      )
+              else:
+                  subprocess.run(
+                      [*fetch_cmd, "origin", refspec], env=env, check=True
+                  )
+              if sparse:
+                  pats = [
+                      p
+                      for s in set(subpaths)
+                      for p in (f"/{s.strip('/')}", f"/{s.strip('/')}/**")
+                  ]
+                  subprocess.run(
+                      [
+                          "git",
+                          "-C",
+                          repo_dir,
+                          "sparse-checkout",
+                          "set",
+                          "--no-cone",
+                          "--",
+                          *pats,
+                      ],
+                      env=env,
+                      check=True,
+                  )
+              subprocess.run(
+                  ["git", "-C", repo_dir, "checkout", "-q", "FETCH_HEAD"],
+                  env=env,
+                  check=True,
+              )
+              for idx, _ in entries:
+                  repo_by_idx[idx] = repo_dir
+
+          for idx, item in enumerate(staged):
+              target = item["targetPath"]
+              src = item["source"]
+              if src["type"] == "git":
+                  sub = (src.get("subpath") or "").strip("/")
+                  src_path = os.path.join(repo_by_idx[idx], sub) if sub else repo_by_idx[idx]
+                  if os.path.isdir(src_path):
+                      os.makedirs(target, exist_ok=True)
+                      for root, dirs, files in os.walk(src_path):
+                          dirs[:] = [d for d in dirs if d != ".git"]
+                          rel = os.path.relpath(root, src_path)
+                          dst_root = target if rel == "." else os.path.join(target, rel)
+                          os.makedirs(dst_root, exist_ok=True)
+                          for fn in files:
+                              shutil.copy2(
+                                  os.path.join(root, fn), os.path.join(dst_root, fn)
+                              )
+                  else:
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      shutil.copy2(src_path, target)
+              elif src["type"] == "inline":
+                  for rel, content in src["files"].items():
+                      dst = os.path.join(target, rel)
+                      os.makedirs(os.path.dirname(dst), exist_ok=True)
+                      with open(dst, "w", encoding="utf-8", newline="\n") as out:
+                          out.write(content)
+      finally:
+          for d in tmp_dirs:
+              shutil.rmtree(d, ignore_errors=True)
+          try:
+              os.remove(spec_path)
+          except OSError:
+              pass
+          os.environ.pop("DTAAS_JOB_SPEC", None)
+
+      wd = spec.get("workingDir")
+      if wd:
+          os.makedirs(wd, exist_ok=True)
+          os.chdir(wd)
+
+      cmd = spec["lifecycle"]["execute"]
+      for candidate in (
+          cmd[0],
+          cmd[1] if len(cmd) > 1 and not cmd[1].startswith("-") else None,
+      ):
+          if candidate and os.path.isfile(candidate):
+              os.chmod(
+                  candidate,
+                  os.stat(candidate).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
+              )
+
+      os.execvp(cmd[0], cmd)
+      PY
+  after_script:
+    - echo "DTAAS_EXECUTION_END id=${DTAAS_EXECUTION_ID}"
+
+execute_tagged:
+  extends: .dtaas_execute
+  tags:
+    - "${DTAAS_RUNNER_TAG}"
+  rules:
+    - if: '$DTAAS_RUNNER_TAG != null && $DTAAS_RUNNER_TAG != ""'
+
+execute_untagged:
+  extends: .dtaas_execute
+  rules:
+    - if: '$DTAAS_RUNNER_TAG == null || $DTAAS_RUNNER_TAG == ""'

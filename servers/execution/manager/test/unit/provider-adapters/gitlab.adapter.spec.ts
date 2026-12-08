@@ -19,18 +19,9 @@ import type { ComputeProviderSnapshot } from '../../../src/provider-registry/ind
 interface FakePipelineState {
   id: number;
   project_id: number;
+  ref: string;
   status: string;
   variables: Array<{ key: string; value: string; variable_type?: string }>;
-  bridges: Array<{
-    id: number;
-    name: string;
-    status: string;
-    downstream_pipeline: {
-      id: number;
-      project_id: number;
-      status: string;
-    } | null;
-  }>;
   jobs: Array<{
     id: number;
     name: string;
@@ -42,7 +33,7 @@ interface FakePipelineState {
   }>;
 }
 
-describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)', () => {
+describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fake HTTP API v4)', () => {
   let server: http.Server;
   let baseUrl: string;
   let nextId = 100;
@@ -71,7 +62,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       for await (const chunk of req) bodyChunks.push(chunk as Buffer);
       const bodyStr = Buffer.concat(bodyChunks).toString('utf8');
 
-      // Project lookup
       const projectMatch = /^\/api\/v4\/projects\/([^/]+)$/.exec(url.pathname);
       if (projectMatch && req.method === 'GET') {
         if (
@@ -86,13 +76,13 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         res.end(
           JSON.stringify({
             id: 77,
+            default_branch: 'master',
             path_with_namespace: decodeURIComponent(projectMatch[1]),
           }),
         );
         return;
       }
 
-      // POST trigger pipeline
       if (
         /^\/api\/v4\/projects\/[^/]+\/pipeline$/.test(url.pathname) &&
         req.method === 'POST'
@@ -110,9 +100,9 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         const state: FakePipelineState = {
           id,
           project_id: 77,
+          ref: parsed.ref,
           status: 'pending',
           variables: parsed.variables,
-          bridges: [],
           jobs: [],
         };
         pipelines.set(id, state);
@@ -129,7 +119,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // GET pipelines list (supports pagination)
       if (
         /^\/api\/v4\/projects\/[^/]+\/pipelines$/.test(url.pathname) &&
         req.method === 'GET'
@@ -150,7 +139,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // GET pipeline variables
       const varsMatch =
         /^\/api\/v4\/projects\/[^/]+\/pipelines\/(\d+)\/variables$/.exec(
           url.pathname,
@@ -162,7 +150,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // GET single pipeline
       const pipMatch = /^\/api\/v4\/projects\/[^/]+\/pipelines\/(\d+)$/.exec(
         url.pathname,
       );
@@ -184,19 +171,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // GET bridges
-      const brMatch =
-        /^\/api\/v4\/projects\/[^/]+\/pipelines\/(\d+)\/bridges$/.exec(
-          url.pathname,
-        );
-      if (brMatch && req.method === 'GET') {
-        const p = pipelines.get(Number(brMatch[1]));
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify(p?.bridges ?? []));
-        return;
-      }
-
-      // GET jobs
       const jobsMatch =
         /^\/api\/v4\/projects\/[^/]+\/pipelines\/(\d+)\/jobs$/.exec(
           url.pathname,
@@ -208,7 +182,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // GET job trace
       const traceMatch =
         /^\/api\/v4\/projects\/[^/]+\/jobs\/(\d+)\/trace$/.exec(url.pathname);
       if (traceMatch && req.method === 'GET') {
@@ -225,7 +198,6 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         return;
       }
 
-      // POST cancel pipeline
       const cancelMatch =
         /^\/api\/v4\/projects\/[^/]+\/pipelines\/(\d+)\/cancel$/.exec(
           url.pathname,
@@ -275,47 +247,69 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
     return new GitLabComputeProviderAdapter(new GitLabClient(cfg), cfg);
   }
 
-  function makeSnapshot(project = 'dtaas/runner'): ComputeProviderSnapshot {
+  function makeSnapshot(
+    overrides: Partial<{
+      project: string;
+      branch?: string;
+      runnerTag?: string;
+    }> = {},
+  ): ComputeProviderSnapshot {
     return {
       computeProviderId: 'cp-gl',
       name: 'gl-prod',
       providerKind: 'gitlab',
-      config: { url: baseUrl, project, branch: 'main', runnerTag: 'linux' },
+      maxJobDurationSec: 3600,
+      config: {
+        url: baseUrl,
+        project: overrides.project ?? 'dtaas/runner',
+        ...(overrides.branch !== undefined ? { branch: overrides.branch } : {}),
+        ...(overrides.runnerTag !== undefined
+          ? { runnerTag: overrides.runnerTag }
+          : {}),
+      },
       capabilities: {},
     };
   }
 
-  function makeConfig(): NormalizedDtConfig {
+  function makeConfig(withRuntimeData = true): NormalizedDtConfig {
     return {
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'dt-gl', version: '1.0.0' },
-      stagedArtifacts: [
+      manifest: {
+        id: 'mass-spring',
+        version: '1.0.0',
+        mode: 'one_off',
+        workingDir: '/dt',
+        lifecycle: { execute: ['./lifecycle/execute'] },
+        ...(withRuntimeData ? { parameters: { p: 1 } } : {}),
+      },
+      assets: [
         {
           name: 'code',
-          assetType: 'dt',
-          mountPath: '/dt',
-          source: { kind: 'git', uri: 'https://gitlab.example.org/dt.git' },
-          credentialRef: { scope: 'user', name: 'stage-pat' },
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'git',
+            uri: 'https://gitlab.example.org/dt.git',
+            branch: 'main',
+            credentialRef: { scope: 'user', name: 'stage-pat' },
+          },
         },
       ],
-      runtimeConnections: [],
-      runtimeParameters: { p: 1 },
-      compute: {
-        platform: 'GITLAB_CI',
-        mode: 'ONE_OFF',
+      infrastructure: {
+        image: 'eclipse-temurin:17-jre',
         timeouts: {
-          stagingTimeoutSec: 60,
+          stagingSec: 60,
           maxRuntimeSec: 600,
-          saveTimeoutSec: 30,
-          terminateTimeoutSec: 30,
+          saveSec: 30,
+          terminateSec: 30,
         },
-        gitlabOptions: { dtName: 'mass-spring', ref: 'main' },
       },
-      rawDocument: {},
+      externalServices: [],
+      physicalTwins: [],
+      rawDocuments: [],
     };
   }
 
-  it('triggers once with file variable (zero compute_provider token leak), runs search-only on crash retry, and tracks execute-stage readiness + per-job trace cursor', async () => {
+  it('auto-resolves default_branch, sends DTAAS_IMAGE + DTAAS_JOB_SPEC + pure DTAAS_RUNTIME_CONFIG, retries search-only, and tracks direct jobs & traces', async () => {
     const adapter = makeAdapter();
     let mutated = false;
     const resources: Array<{
@@ -366,11 +360,11 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
     });
     expect(mutated).toBe(false);
 
-    // Valid start
+    // Valid start (omits branch on provider -> auto-resolves project.default_branch = 'master')
     const started = await adapter.start({
       executionId: 'exec-gl-1',
-      config: makeConfig(),
-      snapshot: makeSnapshot(),
+      config: makeConfig(true),
+      snapshot: makeSnapshot({ runnerTag: 'linux' }),
       secrets: {
         compute_provider: { kind: 'token', token: 'glpat-valid' },
         'staged:code': { kind: 'token', token: 'glpat-stage-only' },
@@ -390,16 +384,31 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
     expect(triggerCalls).toBe(1);
     expect(resources).toHaveLength(1);
 
-    const parentId = Number(resources[0].platformHandle.split(':')[1]);
-    const parent = pipelines.get(parentId) as FakePipelineState;
-    const runtimeVar = parent.variables.find(
+    const pipelineId = Number(resources[0].platformHandle.split(':')[1]);
+    const pipeline = pipelines.get(pipelineId) as FakePipelineState;
+    expect(pipeline.ref).toBe('master');
+    expect(pipeline.variables.find((v) => v.key === 'DTAAS_IMAGE')?.value).toBe(
+      'eclipse-temurin:17-jre',
+    );
+    expect(
+      pipeline.variables.find((v) => v.key === 'DTAAS_RUNNER_TAG')?.value,
+    ).toBe('linux');
+
+    const jobSpecVar = pipeline.variables.find(
+      (v) => v.key === 'DTAAS_JOB_SPEC',
+    );
+    expect(jobSpecVar?.variable_type).toBe('file');
+    expect(jobSpecVar?.value).toContain('glpat-stage-only');
+    expect(jobSpecVar?.value).not.toContain('glpat-valid');
+
+    const runtimeVar = pipeline.variables.find(
       (v) => v.key === 'DTAAS_RUNTIME_CONFIG',
     );
     expect(runtimeVar?.variable_type).toBe('file');
     expect(runtimeVar?.value).not.toContain('glpat-valid');
-    expect(runtimeVar?.value).toContain('glpat-stage-only');
+    expect(runtimeVar?.value).not.toContain('glpat-stage-only');
 
-    // Simulate crash before recordResource was persisted, then priorAttemptedMutation=true retry:
+    // Crash retry runs search-only (MUST NOT re-POST)
     const recoveredResources: typeof resources = [];
     const retryRes = await adapter.start({
       executionId: 'exec-gl-1',
@@ -415,50 +424,24 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       },
     });
     expect(retryRes).toEqual({ outcome: 'started', phase: 'pending' });
-    expect(triggerCalls).toBe(1); // MUST NOT re-POST!
+    expect(triggerCalls).toBe(1);
     expect(recoveredResources).toEqual(resources);
 
-    // Add child downstream pipeline in `create` stage (execute still pending -> overall pending per FR7)
-    const childId = 500;
-    const child: FakePipelineState = {
-      id: childId,
-      project_id: 77,
-      status: 'running',
-      variables: [],
-      bridges: [],
-      jobs: [
-        {
-          id: 901,
-          name: 'create-env',
-          stage: 'create',
-          status: 'running',
-          started_at: '2026-12-03T15:00:00.000Z',
-          failure_reason: null,
-          trace: 'creating...\n',
-        },
-        {
-          id: 902,
-          name: 'execute-dt',
-          stage: 'execute',
-          status: 'pending',
-          started_at: null,
-          failure_reason: null,
-          trace: '',
-        },
-      ],
-    };
-    pipelines.set(childId, child);
-    parent.status = 'running';
-    parent.bridges = [
+    // Direct pipeline job in pending -> observedStatus: 'pending'
+    pipeline.status = 'running';
+    pipeline.jobs = [
       {
-        id: 1,
-        name: 'trigger-dt',
-        status: 'success',
-        downstream_pipeline: { id: childId, project_id: 77, status: 'running' },
+        id: 902,
+        name: 'execute_tagged',
+        stage: 'execute',
+        status: 'pending',
+        started_at: null,
+        failure_reason: null,
+        trace: '',
       },
     ];
 
-    const obsCreate = await adapter.observe({
+    const obsPending = await adapter.observe({
       executionId: 'exec-gl-1',
       config: makeConfig(),
       snapshot: makeSnapshot(),
@@ -467,20 +450,20 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       logCursor: null,
       unconfirmedScriptHandles: [],
     });
-    expect(obsCreate).toMatchObject({
+    expect(obsPending).toMatchObject({
       isReachable: true,
       observedStatus: 'pending',
-      outputChunks: [{ source: 'create-env', content: 'creating...\n' }],
     });
-    expect(obsCreate.isReachable && obsCreate.executeStartedAt).toBeUndefined();
+    expect(
+      obsPending.isReachable && obsPending.executeStartedAt,
+    ).toBeUndefined();
 
-    // Now execute starts + appends trace, then finishes
-    child.jobs[0].status = 'success';
-    child.jobs[1].status = 'running';
-    child.jobs[1].started_at = '2026-12-03T15:00:10.000Z';
-    child.jobs[1].trace = 'tick 1\n';
+    // Job enters running + produces trace
+    pipeline.jobs[0].status = 'running';
+    pipeline.jobs[0].started_at = '2026-12-03T15:00:10.000Z';
+    pipeline.jobs[0].trace = 'tick 1\n';
 
-    const cursor1 = obsCreate.isReachable ? obsCreate.updatedLogCursor : null;
+    const cursor1 = obsPending.isReachable ? obsPending.updatedLogCursor : null;
     const obsRun = await adapter.observe({
       executionId: 'exec-gl-1',
       config: makeConfig(),
@@ -494,10 +477,10 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       isReachable: true,
       observedStatus: 'running',
       executeStartedAt: new Date('2026-12-03T15:00:10.000Z'),
-      outputChunks: [{ source: 'execute-dt', content: 'tick 1\n' }],
+      outputChunks: [{ source: 'execute_tagged', content: 'tick 1\n' }],
     });
 
-    // Stop discovers/cancels both parent + downstream & release confirms terminal
+    // Stop discovers & cancels direct pipeline, release confirms terminal
     const stopped = await adapter.stop({
       executionId: 'exec-gl-1',
       config: makeConfig(),
@@ -509,11 +492,11 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       stopTimeoutSec: 5,
       recordResource: async (kind, platformHandle) => {
         expect(kind).toBe('GITLAB_PIPELINE');
-        expect(platformHandle).toBe(`dtaas/runner:${parentId}`);
+        expect(platformHandle).toBe(`dtaas/runner:${pipelineId}`);
       },
     });
     expect(stopped).toEqual({ outcome: 'stopped' });
-    expect(cancelCalls).toEqual([parentId, childId]);
+    expect(cancelCalls).toEqual([pipelineId]);
 
     const released = await adapter.release({
       executionId: 'exec-gl-1',
@@ -524,14 +507,44 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
     });
     expect(released).toEqual({
       outcome: 'released',
-      releasedHandles: [`dtaas/runner:${parentId}`],
+      releasedHandles: [`dtaas/runner:${pipelineId}`],
     });
   });
 
-  it('handles HTTP 500 as transient, 404 as gone/released, latest retry job attempt, pagination beyond page 1, and release search-and-cancel', async () => {
+  it('omits DTAAS_RUNTIME_CONFIG when no runtime data exists, handles 500/404, retries, timeout failure_reason, and pagination', async () => {
     const adapter = makeAdapter();
 
-    // 1. HTTP 500 -> transient unreachable (not permanent start_failed)
+    // Omit DTAAS_RUNTIME_CONFIG and DTAAS_RUNNER_TAG when absent
+    const resBare: Array<{
+      kind: 'DOCKER_CONTAINER' | 'DOCKER_NETWORK' | 'GITLAB_PIPELINE';
+      platformHandle: string;
+    }> = [];
+    await adapter.start({
+      executionId: 'exec-gl-bare',
+      config: makeConfig(false),
+      snapshot: makeSnapshot(),
+      secrets: { compute_provider: { kind: 'token', token: 'glpat-valid' } },
+      resources: resBare,
+      priorAttemptedMutation: false,
+      firstAttemptAt: new Date(),
+      markAttemptedMutation: async () => {},
+      recordResource: async (k, h) => {
+        resBare.push({ kind: k, platformHandle: h });
+      },
+    });
+    const barePid = Number(resBare[0].platformHandle.split(':')[1]);
+    const barePipeline = pipelines.get(barePid)!;
+    expect(
+      barePipeline.variables.find((v) => v.key === 'DTAAS_RUNTIME_CONFIG'),
+    ).toBeUndefined();
+    expect(
+      barePipeline.variables.find((v) => v.key === 'DTAAS_RUNNER_TAG'),
+    ).toBeUndefined();
+    expect(
+      barePipeline.variables.find((v) => v.key === 'DTAAS_JOB_SPEC'),
+    ).toBeDefined();
+
+    // 1. HTTP 500 -> transient unreachable
     force500Once = true;
     const err500 = await adapter.start({
       executionId: 'exec-gl-500',
@@ -564,38 +577,18 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       endReason: 'environment_gone',
     });
 
-    // 3. observe() selects latest (highest-ID) execute job attempt when retries exist
-    const retryParentId = 600;
-    const retryChildId = 601;
-    pipelines.set(retryParentId, {
-      id: retryParentId,
+    // 3. observe() selects latest execute job attempt & maps job_execution_timeout -> platform_time_limit
+    const retryPid = 600;
+    pipelines.set(retryPid, {
+      id: retryPid,
       project_id: 77,
-      status: 'running',
+      ref: 'main',
+      status: 'failed',
       variables: [{ key: 'DTAAS_EXECUTION_ID', value: 'exec-gl-retry' }],
-      bridges: [
-        {
-          id: 2,
-          name: 'trigger-dt',
-          status: 'running',
-          downstream_pipeline: {
-            id: retryChildId,
-            project_id: 77,
-            status: 'running',
-          },
-        },
-      ],
-      jobs: [],
-    });
-    pipelines.set(retryChildId, {
-      id: retryChildId,
-      project_id: 77,
-      status: 'running',
-      variables: [],
-      bridges: [],
       jobs: [
         {
           id: 910,
-          name: 'execute-dt',
+          name: 'execute_untagged',
           stage: 'execute',
           status: 'failed',
           started_at: '2026-12-03T15:00:00.000Z',
@@ -604,16 +597,16 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
         },
         {
           id: 915,
-          name: 'execute-dt',
+          name: 'execute_untagged',
           stage: 'execute',
-          status: 'running',
+          status: 'failed',
           started_at: '2026-12-03T15:01:00.000Z',
-          failure_reason: null,
-          trace: 'attempt 2 running\n',
+          failure_reason: 'job_execution_timeout',
+          trace: 'attempt 2 timed out\n',
         },
       ],
     });
-    const obsRetry = await adapter.observe({
+    const obsTimeout = await adapter.observe({
       executionId: 'exec-gl-retry',
       config: makeConfig(),
       snapshot: makeSnapshot(),
@@ -621,27 +614,28 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
       resources: [
         {
           kind: 'GITLAB_PIPELINE',
-          platformHandle: `dtaas/runner:${retryParentId}`,
+          platformHandle: `dtaas/runner:${retryPid}`,
         },
       ],
       logCursor: null,
       unconfirmedScriptHandles: [],
     });
-    expect(obsRetry).toMatchObject({
+    expect(obsTimeout).toMatchObject({
       isReachable: true,
-      observedStatus: 'running',
+      observedStatus: 'ended',
+      endReason: 'platform_time_limit',
       executeStartedAt: new Date('2026-12-03T15:01:00.000Z'),
     });
 
-    // 4. Pagination past page 1 (>20 pipelines) + release() discovering and actively cancelling running pipeline
+    // 4. Pagination past page 1 (>20 pipelines) + release() discovering and cancelling
     for (let i = 0; i < 22; i += 1) {
       const pid = 700 + i;
       pipelines.set(pid, {
         id: pid,
         project_id: 77,
+        ref: 'main',
         status: 'success',
         variables: [{ key: 'DTAAS_EXECUTION_ID', value: `other-${i}` }],
-        bridges: [],
         jobs: [],
       });
     }
@@ -649,9 +643,9 @@ describe('GitLabComputeProviderAdapter + GitLabClient (fake HTTP GitLab API v4)'
     pipelines.set(targetPid, {
       id: targetPid,
       project_id: 77,
+      ref: 'main',
       status: 'running',
       variables: [{ key: 'DTAAS_EXECUTION_ID', value: 'exec-gl-paged' }],
-      bridges: [],
       jobs: [],
     });
 

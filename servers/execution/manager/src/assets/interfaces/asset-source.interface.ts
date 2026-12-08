@@ -1,7 +1,7 @@
 import type { SecretPayload } from '../../credentials/index.js';
 import type {
-  StagedArtifact,
-  StagedArtifactSource,
+  StagedAsset,
+  StagedAssetSource,
 } from '../../dt-configuration/index.js';
 import type { ArchiveBudgetTracker } from '../asset-archive.builder.js';
 import type {
@@ -10,10 +10,10 @@ import type {
 } from './asset-stager.interface.js';
 
 export interface StagedSourceItem<
-  TSource extends StagedArtifactSource = StagedArtifactSource,
+  TSource extends StagedAssetSource = StagedAssetSource,
 > {
   readonly index: number;
-  readonly artifact: StagedArtifact & { readonly source: TSource };
+  readonly artifact: StagedAsset & { readonly source: TSource };
   readonly credential?: SecretPayload;
 }
 
@@ -32,9 +32,9 @@ export interface IPreparedAssetBatch {
 }
 
 export interface IAssetSource<
-  TSource extends StagedArtifactSource = StagedArtifactSource,
+  TSource extends StagedAssetSource = StagedAssetSource,
 > {
-  readonly kind: TSource['kind'];
+  readonly kind: TSource['type'];
   prepareBatch(
     items: readonly StagedSourceItem<TSource>[],
     ctx: AssetBatchContext,

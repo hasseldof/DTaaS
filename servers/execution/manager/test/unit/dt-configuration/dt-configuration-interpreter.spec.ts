@@ -1,573 +1,298 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  ASSET_V1ALPHA1_SCHEMA,
   ConfigurationValidationError,
   DtConfigurationInterpreter,
-  type IDtConfigSchemaParser,
-  type NormalizedDtConfig,
+  EXTERNAL_SERVICE_V1ALPHA1_SCHEMA,
+  getLinkedAssets,
+  getStagedAssets,
+  INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+  MANIFEST_V1ALPHA1_SCHEMA,
+  PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+  requiresNetworkEgress,
 } from '../../../src/dt-configuration/index.js';
 
-const FULL_DOCKER_YAML = `
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: incubator-twin
-  version: "1.0.0"
+const minimalManifest = {
+  schema: MANIFEST_V1ALPHA1_SCHEMA,
+  id: 'msd',
+  mode: 'one_off',
+  lifecycle: { execute: ['./lifecycle/execute'] },
+};
 
-assets:
-  lifecycle:
-    execute: [/bin/sh, /dt/assets/dt/lifecycle/execute]
-    save: [/bin/sh, /dt/assets/dt/lifecycle/save]
-    terminate: [/bin/sh, /dt/assets/dt/lifecycle/terminate]
-  parameters:
-    modelVariant: four-parameter
-    stepSizeSec: 3.0
-  items:
-    - name: dt-files
-      assetType: dt
-      mode: stage
-      store:
-        type: git
-        uri: https://gitlab.example.org/alice/incubator.git
-        ref: main
-        subpath: dt
-      mountPath: /dt/assets/dt
-      credentialRef: { scope: user, name: alice-git }
+const minimalInfra = {
+  schema: INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+  image: 'alpine:3.21',
+};
 
-    - name: inline-overlay
-      assetType: data
-      mode: stage
-      store:
-        type: inline
-        files:
-          config.json: '{"enabled":true}'
-      mountPath: /dt/assets/dt
-
-    - name: historical-dataset
-      assetType: data
-      mode: link
-      store: { type: s3, uri: "s3://datasets/2026/" }
-      alias: historical_s3
-      credentialRef: { scope: user, name: alice-s3 }
-
-infrastructure:
-  platform: ANY_CONTAINER
-  computeProvider: { scope: user, name: alice-docker }
-  os: linux
-  arch: amd64
-  mode: CONTINUOUS
-  runtimeImage: registry.example.org/dt/python-fmi:3.12
-  imagePullCredentialRef: { scope: user, name: alice-reg }
-  resources: { cpuCores: 2, memoryMb: 2048, pidsLimit: 256, gpuCount: 0 }
-  timeouts:
-    stagingTimeoutSec: 300
-    maxRuntimeSec: 0
-    saveTimeoutSec: 120
-    terminateTimeoutSec: 60
-
-externalServices:
-  - alias: timeseries_db
-    serviceType: influxdb
-    endpoint: https://influx.lab.example.org:8086
-    config: { org: lab, bucket: incubator_raw }
-    credentialRef: { scope: user, name: alice-influx }
-
-physicalTwins:
-  - alias: incubator_box_01
-    protocol: mqtt
-    endpoint: mqtts://incubator.lab.example.org:8883
-    parameters: { targetTempC: 37.5, sampleIntervalSec: 3 }
-    credentialRef: { scope: user, name: alice-pt-mqtt }
-`;
-
-function expectValidationFailure(
-  fn: () => unknown,
-  expectedCode: string,
-): ConfigurationValidationError {
-  try {
-    fn();
-    throw new Error(`Expected ConfigurationValidationError (${expectedCode})`);
-  } catch (error: unknown) {
-    expect(error).toBeInstanceOf(ConfigurationValidationError);
-    const validationErr = error as ConfigurationValidationError;
-    const codes = validationErr.issues.map((i) => i.code);
-    expect(codes).toContain(expectedCode);
-    return validationErr;
-  }
-}
-
-describe('DtConfigurationInterpreter', () => {
+describe('DtConfigurationInterpreter (dtaas/dt/*/v1alpha1)', () => {
   const interpreter = new DtConfigurationInterpreter();
 
-  it('parses and normalizes full 0.1-alpha Docker continuous YAML', () => {
-    const normalized = interpreter.interpret(FULL_DOCKER_YAML);
-
-    expect(normalized.schemaVersion).toBe('0.1-alpha');
-    expect(normalized.metadata).toEqual({
-      dtId: 'incubator-twin',
-      version: '1.0.0',
+  it('interprets a minimal multi-document YAML stream with comments and empty separators', () => {
+    const yaml = `
+# leading comment
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: pendulum
+mode: one_off
+lifecycle:
+  execute: ["python3", "/app/run.py"]
+---
+# empty doc separator below
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+image: myorg/pendulum:1.0
+`;
+    const cfg = interpreter.interpret(yaml);
+    expect(cfg.manifest).toEqual({
+      id: 'pendulum',
+      version: null,
+      mode: 'one_off',
+      lifecycle: { execute: ['python3', '/app/run.py'] },
     });
-    expect(normalized.stagedArtifacts).toHaveLength(2);
-    expect(normalized.stagedArtifacts[0]).toEqual({
-      name: 'dt-files',
-      assetType: 'dt',
-      mountPath: '/dt/assets/dt',
-      source: {
-        kind: 'git',
-        uri: 'https://gitlab.example.org/alice/incubator.git',
-        ref: 'main',
-        subpath: 'dt',
-      },
-      credentialRef: { scope: 'user', name: 'alice-git' },
+    expect(cfg.manifest.workingDir).toBeUndefined();
+    expect(cfg.infrastructure.image).toBe('myorg/pendulum:1.0');
+    expect(cfg.infrastructure.timeouts).toEqual({
+      stagingSec: 300,
+      saveSec: 120,
+      terminateSec: 60,
     });
-    expect(normalized.runtimeConnections).toHaveLength(3);
-    expect(
-      normalized.runtimeConnections.map((c) => [c.origin, c.alias]),
-    ).toEqual([
-      ['linked_data', 'historical_s3'],
-      ['external_service', 'timeseries_db'],
-      ['physical_twin', 'incubator_box_01'],
-    ]);
-    expect(normalized.compute.providerPin).toEqual({
-      kind: 'name',
-      scope: 'user',
-      name: 'alice-docker',
-    });
+    expect(cfg.assets).toEqual([]);
+    expect(cfg.externalServices).toEqual([]);
+    expect(cfg.physicalTwins).toEqual([]);
+    expect(requiresNetworkEgress(cfg)).toBe(false);
   });
 
-  it('parses offline Docker one-off and GitLab one-off (with dtName fallback and explicit dtName)', () => {
-    const offlineDocker = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'offline-dt' },
-      assets: {
-        lifecycle: { execute: ['/bin/sh', '-c', 'echo ok'] },
+  it('interprets a JSON array containing all five part types, via references, and per-asset parameters', () => {
+    const cfg = interpreter.interpret([
+      {
+        ...minimalManifest,
+        version: '2.0.0',
+        workingDir: '/dt',
+        parameters: { horizon: 100 },
       },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
+      {
+        schema: ASSET_V1ALPHA1_SCHEMA,
+        name: 'fmu-1',
+        mode: 'stage',
+        targetPath: '/models/fmu1.fmu',
+        source: {
+          type: 'git',
+          uri: 'https://gitlab.example.org/dt/repo.git',
+          branch: 'main',
+          subpath: 'models/fmu1.fmu',
+          credentialRef: { scope: 'user', name: 'git-pat' },
+        },
+        parameters: { c2: 1.5 },
       },
-    });
-    expect(offlineDocker.stagedArtifacts).toEqual([]);
-    expect(offlineDocker.runtimeConnections).toEqual([]);
-    expect(offlineDocker.compute.timeouts).toEqual({
-      stagingTimeoutSec: 300,
-      maxRuntimeSec: 0,
-      saveTimeoutSec: 120,
-      terminateTimeoutSec: 60,
-    });
-
-    const gitlabDefault = interpreter.interpret(`
-schemaVersion: "0.1-alpha"
-metadata:
-  dtId: incubator-gitlab
-assets: {}
-infrastructure:
-  platform: GITLAB_CI
-  mode: ONE_OFF
-  timeouts:
-    maxRuntimeSec: 900
-`);
-    expect(gitlabDefault.compute.gitlabOptions).toEqual({
-      dtName: 'incubator-gitlab',
-      ref: undefined,
-      runnerTag: undefined,
-    });
-
-    const gitlabExplicit = interpreter.interpret({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'my-id' },
-      assets: {},
-      infrastructure: {
-        platform: 'GITLAB_CI',
-        mode: 'ONE_OFF',
-        options: {
-          dtName: 'custom-trigger-name',
-          ref: 'dev',
-          runnerTag: 'gpu',
+      {
+        schema: ASSET_V1ALPHA1_SCHEMA,
+        name: 's3-data',
+        mode: 'link',
+        source: {
+          type: 's3',
+          uri: 's3://bucket/path/',
+          credentialRef: { scope: 'user', name: 's3-key' },
         },
-        timeouts: { maxRuntimeSec: 600 },
       },
-    });
-    expect(gitlabExplicit.compute.gitlabOptions).toEqual({
-      dtName: 'custom-trigger-name',
-      ref: 'dev',
-      runnerTag: 'gpu',
-    });
-  });
-
-  it('rejects multi-doc YAML, malformed YAML, empty docs, and unsupported schemaVersion', () => {
-    expectValidationFailure(
-      () =>
-        interpreter.interpret(
-          '---\nschemaVersion: "0.1-alpha"\n---\nschemaVersion: "0.1-alpha"\n',
-        ),
-      'invalid_document_count',
-    );
-    expectValidationFailure(
-      () => interpreter.interpret('schemaVersion: [unclosed'),
-      'malformed_yaml',
-    );
-    expectValidationFailure(
-      () => interpreter.interpret(''),
-      'invalid_document_count',
-    );
-    expectValidationFailure(
-      () => interpreter.interpret({ schemaVersion: 'v1alpha1' }),
-      'unsupported_schema_version',
-    );
-  });
-
-  it('strictly rejects legacy fields (apiVersion, targetId, networkZones, viaService, libms)', () => {
-    expect(() =>
-      interpreter.interpret({
-        schemaVersion: '0.1-alpha',
-        apiVersion: 'dtaas.execution/v1alpha1',
-        metadata: { dtId: 'legacy' },
-        assets: {},
-        infrastructure: {
-          platform: 'GITLAB_CI',
-          mode: 'ONE_OFF',
-          timeouts: { maxRuntimeSec: 60 },
-        },
-      }),
-    ).toThrow(ConfigurationValidationError);
-
-    expect(() =>
-      interpreter.interpret({
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'legacy-pt' },
-        assets: {},
-        infrastructure: {
-          platform: 'DOCKER',
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          targetId: 'old-target',
-        },
-      }),
-    ).toThrow(ConfigurationValidationError);
-
-    expect(() =>
-      interpreter.interpret({
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'legacy-via' },
-        assets: { lifecycle: { execute: ['echo'] } },
-        infrastructure: {
-          platform: 'DOCKER',
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-        },
-        physicalTwins: [
+      {
+        schema: EXTERNAL_SERVICE_V1ALPHA1_SCHEMA,
+        name: 'lab-mqtt',
+        endpoint: 'mqtt://broker.example.org:1883',
+        config: { qos: 1 },
+      },
+      {
+        schema: PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+        name: 'beam-01',
+        connections: [
           {
-            alias: 'pt1',
-            protocol: 'mqtt',
-            endpoint: 'mqtt://broker:1883',
-            viaService: 'broker',
+            via: 'lab-mqtt',
+            config: { topics: ['cpsens/1/data'] },
+          },
+          {
+            endpoint: 'opc.tcp://plc.example.org:4840',
+            credentialRef: { scope: 'user', name: 'plc-auth' },
           },
         ],
-      }),
-    ).toThrow(ConfigurationValidationError);
+        parameters: { samplingHz: 256 },
+      },
+      {
+        ...minimalInfra,
+        provider: { scope: 'platform', name: 'platform-docker' },
+        os: 'linux',
+        arch: 'amd64',
+        resources: { cpuCores: 2, memoryMb: 512, pidsLimit: 128, gpuCount: 1 },
+        timeouts: {
+          stagingSec: 60,
+          maxRuntimeSec: 300,
+          saveSec: 30,
+          terminateSec: 15,
+        },
+      },
+    ]);
 
+    expect(cfg.manifest.version).toBe('2.0.0');
+    expect(cfg.manifest.workingDir).toBe('/dt');
+    expect(getStagedAssets(cfg)).toHaveLength(1);
+    expect(getLinkedAssets(cfg)).toHaveLength(1);
+    expect(cfg.externalServices).toHaveLength(1);
+    expect(cfg.physicalTwins).toHaveLength(1);
+    expect(requiresNetworkEgress(cfg)).toBe(true);
+  });
+
+  it('rejects single non-array JSON objects and empty inputs', () => {
     expect(() =>
-      interpreter.interpret({
-        schemaVersion: '0.1-alpha',
-        metadata: { dtId: 'legacy-libms' },
-        assets: {
-          lifecycle: { execute: ['echo'] },
-          items: [
+      interpreter.interpret(minimalManifest as unknown as readonly unknown[]),
+    ).toThrow(ConfigurationValidationError);
+    expect(() => interpreter.interpret([])).toThrow(
+      ConfigurationValidationError,
+    );
+    expect(() => interpreter.interpret('   \n---\n# only comment')).toThrow(
+      ConfigurationValidationError,
+    );
+  });
+
+  it('rejects missing or duplicate singletons and duplicate names with document-indexed paths', () => {
+    try {
+      interpreter.interpret([
+        minimalManifest,
+        minimalManifest,
+        minimalInfra,
+        {
+          schema: EXTERNAL_SERVICE_V1ALPHA1_SCHEMA,
+          name: 'dup',
+          endpoint: 'https://a.example.org',
+        },
+        {
+          schema: EXTERNAL_SERVICE_V1ALPHA1_SCHEMA,
+          name: 'dup',
+          endpoint: 'https://b.example.org',
+        },
+      ]);
+      throw new Error('expected failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigurationValidationError);
+      const issues = (err as ConfigurationValidationError).issues;
+      expect(issues.map((i) => `${i.path}:${i.code}`)).toEqual(
+        expect.arrayContaining([
+          'documents[1]:duplicate_singleton',
+          'documents[4].name:duplicate_name',
+        ]),
+      );
+    }
+
+    expect(() => interpreter.interpret([minimalManifest])).toThrow(
+      ConfigurationValidationError,
+    );
+  });
+
+  it('rejects ambiguous git selectors, non-https git uris, bare "/" targetPath, and inline traversal', () => {
+    try {
+      interpreter.interpret([
+        minimalManifest,
+        minimalInfra,
+        {
+          schema: ASSET_V1ALPHA1_SCHEMA,
+          name: 'bad-git',
+          mode: 'stage',
+          targetPath: '/',
+          source: {
+            type: 'git',
+            uri: 'http://insecure.example.org/repo.git',
+            branch: 'main',
+            tag: 'v1.0.0',
+          },
+        },
+        {
+          schema: ASSET_V1ALPHA1_SCHEMA,
+          name: 'bad-inline',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'inline',
+            files: { '../escape.sh': 'echo nope' },
+          },
+        },
+      ]);
+      throw new Error('expected failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigurationValidationError);
+      const paths = (err as ConfigurationValidationError).issues.map(
+        (i) => i.path,
+      );
+      expect(paths).toContain('documents[2].targetPath');
+      expect(paths).toContain('documents[2].source.uri');
+      expect(paths).toContain('documents[2].source');
+      expect(paths).toContain('documents[3].source.files.../escape.sh');
+    }
+  });
+
+  it('rejects dangling physical-twin via references, credentialRef on via, and empty physical-twin', () => {
+    try {
+      interpreter.interpret([
+        minimalManifest,
+        minimalInfra,
+        {
+          schema: PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+          name: 'dangling-pt',
+          connections: [{ via: 'missing-broker' }],
+        },
+        {
+          schema: PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+          name: 'empty-pt',
+        },
+        {
+          schema: PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+          name: 'bad-via-cred',
+          connections: [
             {
-              name: 'a',
-              assetType: 'dt',
-              mode: 'stage',
-              mountPath: '/dt',
-              store: { type: 'libms', uri: 'libms://a' },
+              via: 'missing-broker',
+              credentialRef: { scope: 'user', name: 'secret' },
             },
           ],
         },
-        infrastructure: {
-          platform: 'DOCKER',
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
+      ]);
+      throw new Error('expected failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigurationValidationError);
+      const issues = (err as ConfigurationValidationError).issues;
+      expect(issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: 'documents[2].connections.0.via',
+            code: 'unresolved_external_service',
+          }),
+          expect.objectContaining({ path: 'documents[3]' }),
+          expect.objectContaining({
+            path: 'documents[4].connections.0.credentialRef',
+          }),
+        ]),
+      );
+    }
+  });
+
+  it('rejects unknown schema URI, provider id pin, and maxRuntimeSec: 0', () => {
+    expect(() =>
+      interpreter.interpret([
+        minimalManifest,
+        {
+          ...minimalInfra,
+          provider: { id: '00000000-0000-7000-8000-000000000001' },
+          timeouts: { maxRuntimeSec: 0 },
         },
-      }),
+        { schema: 'dtaas/dt/unknown/v9' },
+      ]),
     ).toThrow(ConfigurationValidationError);
   });
 
-  it('enforces all cross-field invariants (FR3)', () => {
-    const baseDocker = () => ({
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'test-dt' },
-      assets: {
-        lifecycle: { execute: ['/bin/sh', '/dt/run.sh'] },
-        items: [] as Record<string, unknown>[],
-      },
-      infrastructure: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
-        runtimeImage: 'alpine:3.21',
-      } as Record<string, unknown>,
-    });
-
-    // Duplicate item names
-    const dupNames = baseDocker();
-    dupNames.assets.items = [
-      {
-        name: 'same',
-        assetType: 'dt',
-        mode: 'stage',
-        mountPath: '/dt/a',
-        store: { type: 'inline', files: { 'a.sh': 'echo 1' } },
-      },
-      {
-        name: 'same',
-        assetType: 'data',
-        mode: 'stage',
-        mountPath: '/dt/b',
-        store: { type: 'inline', files: { 'b.txt': 'hi' } },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(dupNames),
-      'duplicate_asset_name',
-    );
-
-    // Duplicate runtime aliases
-    const dupAlias = baseDocker();
-    dupAlias.assets.items = [
-      {
-        name: 'd1',
-        alias: 'shared',
-        assetType: 'data',
-        mode: 'link',
-        store: { type: 's3', uri: 's3://b/1' },
-      },
-      {
-        name: 'd2',
-        alias: 'shared',
-        assetType: 'data',
-        mode: 'link',
-        store: { type: 's3', uri: 's3://b/2' },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(dupAlias),
-      'duplicate_runtime_alias',
-    );
-
-    // Missing mountPath on stage & forbidden mountPath on link
-    const missingMount = baseDocker();
-    missingMount.assets.items = [
-      {
-        name: 'a',
-        assetType: 'dt',
-        mode: 'stage',
-        store: { type: 'inline', files: { 'a.sh': 'x' } },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(missingMount),
-      'missing_mount_path',
-    );
-
-    const unsafeMount = baseDocker();
-    unsafeMount.assets.items = [
-      {
-        name: 'a',
-        assetType: 'dt',
-        mode: 'stage',
-        mountPath: '/dt/../etc',
-        store: { type: 'inline', files: { 'a.sh': 'x' } },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(unsafeMount),
-      'invalid_mount_path',
-    );
-
-    const linkMount = baseDocker();
-    linkMount.assets.items = [
-      {
-        name: 'a',
-        assetType: 'data',
-        mode: 'link',
-        mountPath: '/dt/a',
-        store: { type: 's3', uri: 's3://b/1' },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(linkMount),
-      'forbidden_mount_path',
-    );
-
-    // Unsupported stage/link store combos & non-https git uri
-    const s3Stage = baseDocker();
-    s3Stage.assets.items = [
-      {
-        name: 'a',
-        assetType: 'data',
-        mode: 'stage',
-        mountPath: '/dt/a',
-        store: { type: 's3', uri: 's3://b/1' },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(s3Stage),
-      'unsupported_stage_store',
-    );
-
-    const inlineLink = baseDocker();
-    inlineLink.assets.items = [
-      {
-        name: 'a',
-        assetType: 'data',
-        mode: 'link',
-        store: { type: 'inline', files: { 'a.txt': 'x' } },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(inlineLink),
-      'invalid_link_store',
-    );
-
-    const httpGit = baseDocker();
-    httpGit.assets.items = [
-      {
-        name: 'a',
-        assetType: 'dt',
-        mode: 'stage',
-        mountPath: '/dt',
-        store: { type: 'git', uri: 'http://gitlab.example.org/a.git' },
-      },
-    ];
-    expectValidationFailure(
-      () => interpreter.interpret(httpGit),
-      'invalid_git_uri',
-    );
-
-    // DOCKER missing runtimeImage / execute
-    const noImg = baseDocker();
-    delete noImg.infrastructure.runtimeImage;
-    expectValidationFailure(
-      () => interpreter.interpret(noImg),
-      'missing_runtime_image',
-    );
-
-    const noExec = baseDocker();
-    delete (noExec.assets as Record<string, unknown>).lifecycle;
-    expectValidationFailure(
-      () => interpreter.interpret(noExec),
-      'missing_execute_lifecycle',
-    );
-
-    // GITLAB_CI continuous / unbounded maxRuntimeSec / imagePullCredentialRef
-    expectValidationFailure(
-      () =>
-        interpreter.interpret({
-          schemaVersion: '0.1-alpha',
-          metadata: { dtId: 'gl' },
-          assets: {},
-          infrastructure: {
-            platform: 'GITLAB_CI',
-            mode: 'CONTINUOUS',
-            timeouts: { maxRuntimeSec: 60 },
-          },
-        }),
-      'unsupported_gitlab_mode',
-    );
-    expectValidationFailure(
-      () =>
-        interpreter.interpret({
-          schemaVersion: '0.1-alpha',
-          metadata: { dtId: 'gl' },
-          assets: {},
-          infrastructure: {
-            platform: 'GITLAB_CI',
-            mode: 'ONE_OFF',
-            timeouts: { maxRuntimeSec: 0 },
-          },
-        }),
-      'invalid_gitlab_timeout',
-    );
-    expectValidationFailure(
-      () =>
-        interpreter.interpret({
-          schemaVersion: '0.1-alpha',
-          metadata: { dtId: 'gl' },
-          assets: {},
-          infrastructure: {
-            platform: 'GITLAB_CI',
-            mode: 'ONE_OFF',
-            imagePullCredentialRef: { scope: 'user', name: 'reg' },
-            timeouts: { maxRuntimeSec: 120 },
-          },
-        }),
-      'unsupported_gitlab_image_pull',
-    );
-
-    // Conflicting computeProvider and computeProviderId
-    const bothPins = baseDocker();
-    bothPins.infrastructure.computeProvider = { scope: 'user', name: 'd1' };
-    bothPins.infrastructure.computeProviderId =
-      '0194b8c2-7d3a-7f10-9c21-8e2a4b5c6d7e';
-    expectValidationFailure(
-      () => interpreter.interpret(bothPins),
-      'conflicting_provider_pin',
-    );
-  });
-
-  it('publishes valid JSON Schema for OpenAPI (NF14)', () => {
+  it('exports a JSON Schema array discriminated by schema', () => {
     const schema = interpreter.inputJsonSchema();
-    expect(schema).toMatchObject({
-      type: 'object',
-      properties: {
-        schemaVersion: { const: '0.1-alpha' },
-        metadata: { type: 'object' },
-        assets: { type: 'object' },
-        infrastructure: { type: 'object' },
-      },
-    });
-  });
-
-  it('supports adding an alternative schemaVersion parser without modifying core (NF20)', () => {
-    const customParser: IDtConfigSchemaParser = {
-      schemaVersion: '0.2-custom',
-      parse: (decoded) =>
-        ({
-          schemaVersion: '0.2-custom',
-          metadata: {
-            dtId: String(decoded.name ?? 'custom'),
-            version: '0.2.0',
-          },
-          stagedArtifacts: [],
-          runtimeConnections: [],
-          runtimeParameters: {},
-          compute: {
-            platform: 'DOCKER',
-            mode: 'ONE_OFF',
-            runtimeImage: 'alpine:3.21',
-            timeouts: {
-              stagingTimeoutSec: 300,
-              maxRuntimeSec: 0,
-              saveTimeoutSec: 120,
-              terminateTimeoutSec: 60,
-            },
-          },
-          lifecycleCommands: { execute: ['echo', 'custom'] },
-          rawDocument: decoded,
-        }) satisfies NormalizedDtConfig,
-      jsonSchema: () => ({
-        type: 'object',
-        properties: { schemaVersion: { const: '0.2-custom' } },
-      }),
+    expect(schema.type).toBe('array');
+    expect(schema.minItems).toBe(2);
+    const items = schema.items as {
+      oneOf: unknown[];
+      discriminator: { propertyName: string };
     };
-
-    const multi = new DtConfigurationInterpreter([customParser]);
-    const parsed = multi.interpret({
-      schemaVersion: '0.2-custom',
-      name: 'ext-dt',
-    });
-    expect(parsed.metadata.dtId).toBe('ext-dt');
-    expect(multi.inputJsonSchema()).toEqual({
-      type: 'object',
-      properties: { schemaVersion: { const: '0.2-custom' } },
-    });
+    expect(items.oneOf).toHaveLength(5);
+    expect(items.discriminator).toEqual({ propertyName: 'schema' });
   });
 });

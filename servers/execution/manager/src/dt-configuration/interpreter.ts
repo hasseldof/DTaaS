@@ -1,102 +1,278 @@
 import { loadAll } from 'js-yaml';
-import { ConfigurationValidationError } from './errors.js';
+import {
+  type ConfigurationIssue,
+  ConfigurationValidationError,
+} from './errors.js';
 import type {
-  IDtConfigSchemaParser,
   IDtConfigurationInterpreter,
+  IDtPartSchemaParser,
 } from './interfaces/dt-configuration-interpreter.interface.js';
-import type { NormalizedDtConfig } from './model.js';
-import AlphaDtConfigParser from './schemas/alpha-0.1.parser.js';
+import type {
+  DtManifest,
+  ExternalService,
+  InfrastructureSpec,
+  NormalizedAsset,
+  NormalizedDtConfig,
+  PhysicalTwin,
+} from './model.js';
+import { createDefaultV1Alpha1Parsers } from './schemas/v1alpha1.parsers.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function decodeInput(
-  rawDocument: string | Readonly<Record<string, unknown>>,
-): Record<string, unknown> {
-  if (typeof rawDocument !== 'string') {
-    if (!isPlainObject(rawDocument)) {
+function decodeDocuments(
+  rawInput: string | readonly unknown[],
+): readonly Record<string, unknown>[] {
+  if (typeof rawInput === 'string') {
+    let loaded: unknown[];
+    try {
+      loaded = loadAll(rawInput);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Malformed YAML stream';
+      throw new ConfigurationValidationError(message, [
+        { path: '', code: 'malformed_yaml', message },
+      ]);
+    }
+    const nonEmpty = loaded.filter((doc) => doc !== null && doc !== undefined);
+    if (nonEmpty.length === 0) {
       throw new ConfigurationValidationError(
-        'DT configuration root must be a YAML or JSON object',
+        'DT configuration stream must contain at least one YAML document',
         [
           {
             path: '',
-            code: 'invalid_root',
-            message: 'DT configuration root must be a YAML or JSON object',
+            code: 'empty_stream',
+            message:
+              'DT configuration stream must contain at least one YAML document',
           },
         ],
       );
     }
-    return { ...rawDocument };
+    const issues: ConfigurationIssue[] = [];
+    const docs: Record<string, unknown>[] = [];
+    nonEmpty.forEach((doc, index) => {
+      if (!isPlainObject(doc)) {
+        issues.push({
+          path: `documents[${index}]`,
+          code: 'invalid_document',
+          message: 'Each YAML document must be a mapping object',
+        });
+      } else {
+        docs.push(doc);
+      }
+    });
+    if (issues.length > 0) {
+      throw new ConfigurationValidationError(
+        'One or more YAML documents are not mapping objects',
+        issues,
+      );
+    }
+    return docs;
   }
 
-  let docs: unknown[];
-  try {
-    docs = loadAll(rawDocument);
-  } catch (error: unknown) {
-    const message =
-      error instanceof Error ? error.message : 'Malformed YAML document';
-    throw new ConfigurationValidationError(message, [
-      { path: '', code: 'malformed_yaml', message },
-    ]);
-  }
-
-  if (docs.length !== 1 || !isPlainObject(docs[0])) {
+  if (!Array.isArray(rawInput) || rawInput.length === 0) {
     throw new ConfigurationValidationError(
-      'DT configuration must be a single YAML object document',
+      'DT configuration JSON body must be a non-empty array of part documents',
       [
         {
           path: '',
-          code: 'invalid_document_count',
+          code: 'invalid_root',
           message:
-            docs.length > 1
-              ? 'Multi-document YAML streams are not permitted'
-              : 'DT configuration must be a non-empty YAML mapping',
+            'DT configuration JSON body must be a non-empty array of part documents',
         },
       ],
     );
   }
-  return docs[0];
+
+  const issues: ConfigurationIssue[] = [];
+  const docs: Record<string, unknown>[] = [];
+  rawInput.forEach((doc, index) => {
+    if (!isPlainObject(doc)) {
+      issues.push({
+        path: `documents[${index}]`,
+        code: 'invalid_document',
+        message: 'Each document element must be a JSON object',
+      });
+    } else {
+      docs.push({ ...doc });
+    }
+  });
+  if (issues.length > 0) {
+    throw new ConfigurationValidationError(
+      'One or more JSON array elements are not objects',
+      issues,
+    );
+  }
+  return docs;
 }
 
 export default class DtConfigurationInterpreter implements IDtConfigurationInterpreter {
-  private readonly parsers = new Map<string, IDtConfigSchemaParser>();
+  private readonly partParsers = new Map<string, IDtPartSchemaParser>();
 
   constructor(
-    parsers: readonly IDtConfigSchemaParser[] = [new AlphaDtConfigParser()],
+    parsers: readonly IDtPartSchemaParser[] = createDefaultV1Alpha1Parsers(),
   ) {
     for (const parser of parsers) {
-      this.parsers.set(parser.schemaVersion, parser);
+      this.partParsers.set(parser.schema, parser);
     }
   }
 
-  interpret(
-    rawDocument: string | Readonly<Record<string, unknown>>,
-  ): NormalizedDtConfig {
-    const decoded = decodeInput(rawDocument);
-    const version = decoded.schemaVersion;
-    if (typeof version !== 'string' || !this.parsers.has(version)) {
+  interpret(rawInput: string | readonly unknown[]): NormalizedDtConfig {
+    const docs = decodeDocuments(rawInput);
+    const issues: ConfigurationIssue[] = [];
+
+    let manifest: DtManifest | undefined;
+    let infrastructure: InfrastructureSpec | undefined;
+    const assets: NormalizedAsset[] = [];
+    const assetNames = new Set<string>();
+    const externalServices: ExternalService[] = [];
+    const externalServiceNames = new Set<string>();
+    const physicalTwins: Array<{
+      readonly docIndex: number;
+      readonly value: PhysicalTwin;
+    }> = [];
+    const physicalTwinNames = new Set<string>();
+
+    docs.forEach((doc, docIndex) => {
+      const schemaUri = doc.schema;
+      if (typeof schemaUri !== 'string' || !this.partParsers.has(schemaUri)) {
+        issues.push({
+          path: `documents[${docIndex}].schema`,
+          code: 'unsupported_schema',
+          message: `Unsupported or missing schema "${String(schemaUri ?? '')}"; supported schemas: ${[...this.partParsers.keys()].join(', ')}`,
+        });
+        return;
+      }
+
+      const parser = this.partParsers.get(schemaUri)!;
+      try {
+        const normalized = parser.parse(doc, docIndex);
+        switch (normalized.part) {
+          case 'manifest':
+            if (manifest !== undefined) {
+              issues.push({
+                path: `documents[${docIndex}]`,
+                code: 'duplicate_singleton',
+                message: 'At most one manifest document may be submitted',
+              });
+            } else {
+              manifest = normalized.value;
+            }
+            break;
+          case 'infrastructure':
+            if (infrastructure !== undefined) {
+              issues.push({
+                path: `documents[${docIndex}]`,
+                code: 'duplicate_singleton',
+                message: 'At most one infrastructure document may be submitted',
+              });
+            } else {
+              infrastructure = normalized.value;
+            }
+            break;
+          case 'asset':
+            if (assetNames.has(normalized.value.name)) {
+              issues.push({
+                path: `documents[${docIndex}].name`,
+                code: 'duplicate_name',
+                message: `Duplicate asset name "${normalized.value.name}"`,
+              });
+            } else {
+              assetNames.add(normalized.value.name);
+              assets.push(normalized.value);
+            }
+            break;
+          case 'external-service':
+            if (externalServiceNames.has(normalized.value.name)) {
+              issues.push({
+                path: `documents[${docIndex}].name`,
+                code: 'duplicate_name',
+                message: `Duplicate external-service name "${normalized.value.name}"`,
+              });
+            } else {
+              externalServiceNames.add(normalized.value.name);
+              externalServices.push(normalized.value);
+            }
+            break;
+          case 'physical-twin':
+            if (physicalTwinNames.has(normalized.value.name)) {
+              issues.push({
+                path: `documents[${docIndex}].name`,
+                code: 'duplicate_name',
+                message: `Duplicate physical-twin name "${normalized.value.name}"`,
+              });
+            } else {
+              physicalTwinNames.add(normalized.value.name);
+              physicalTwins.push({ docIndex, value: normalized.value });
+            }
+            break;
+        }
+      } catch (error: unknown) {
+        if (error instanceof ConfigurationValidationError) {
+          issues.push(...error.issues);
+        } else {
+          throw error;
+        }
+      }
+    });
+
+    if (manifest === undefined) {
+      issues.push({
+        path: '',
+        code: 'missing_singleton',
+        message: 'A manifest document is required',
+      });
+    }
+    if (infrastructure === undefined) {
+      issues.push({
+        path: '',
+        code: 'missing_singleton',
+        message: 'An infrastructure document is required',
+      });
+    }
+
+    // Version-safe cross-part validation on canonical normalized records
+    for (const pt of physicalTwins) {
+      pt.value.connections?.forEach((conn, connIndex) => {
+        if ('via' in conn && !externalServiceNames.has(conn.via)) {
+          issues.push({
+            path: `documents[${pt.docIndex}].connections.${connIndex}.via`,
+            code: 'unresolved_external_service',
+            message: `Referenced external-service "${conn.via}" was not declared in this DT configuration`,
+          });
+        }
+      });
+    }
+
+    if (issues.length > 0 || !manifest || !infrastructure) {
       throw new ConfigurationValidationError(
-        `Unsupported or missing schemaVersion "${String(version ?? '')}"`,
-        [
-          {
-            path: 'schemaVersion',
-            code: 'unsupported_schema_version',
-            message: `Unsupported schemaVersion; supported versions: ${[...this.parsers.keys()].join(', ')}`,
-          },
-        ],
+        `DT configuration validation failed with ${issues.length} issue(s)`,
+        issues,
       );
     }
-    return this.parsers.get(version)!.parse(decoded);
+
+    return {
+      manifest,
+      assets,
+      infrastructure,
+      externalServices,
+      physicalTwins: physicalTwins.map((pt) => pt.value),
+      rawDocuments: docs,
+    };
   }
 
   inputJsonSchema(): Record<string, unknown> {
-    const schemas = [...this.parsers.values()].map((parser) =>
+    const schemas = [...this.partParsers.values()].map((parser) =>
       parser.jsonSchema(),
     );
-    if (schemas.length === 1) {
-      return schemas[0];
-    }
-    return { oneOf: schemas };
+    return {
+      type: 'array',
+      minItems: 2,
+      items: {
+        oneOf: schemas,
+        discriminator: { propertyName: 'schema' },
+      },
+    };
   }
 }

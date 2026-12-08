@@ -20,7 +20,7 @@ import type {
 export interface ExecutionRow extends Record<string, unknown> {
   execution_id: string;
   dt_id: string;
-  dt_version: string;
+  dt_version: string | null;
   owner_type: OwnerType;
   owner_id: string;
   dt_config: NormalizedDtConfig;

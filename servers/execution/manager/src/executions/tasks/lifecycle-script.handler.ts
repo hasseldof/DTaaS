@@ -22,16 +22,16 @@ export default class LifecycleScriptHandler implements IActionHandler {
 
   timeoutSec(execution: ExecutionRecord, kind: 'save' | 'terminate'): number {
     return kind === 'terminate'
-      ? execution.dtConfig.compute.timeouts.terminateTimeoutSec
-      : execution.dtConfig.compute.timeouts.saveTimeoutSec;
+      ? execution.dtConfig.infrastructure.timeouts.terminateSec
+      : execution.dtConfig.infrastructure.timeouts.saveSec;
   }
 
   validate(claim: ClaimedAction): ActionHandlerResult | null {
     const phase = claim.action.kind === 'terminate' ? 'terminate' : 'save';
     const command =
       phase === 'save'
-        ? claim.execution.dtConfig.lifecycleCommands?.save
-        : claim.execution.dtConfig.lifecycleCommands?.terminate;
+        ? claim.execution.dtConfig.manifest.lifecycle.save
+        : claim.execution.dtConfig.manifest.lifecycle.terminate;
 
     if (!command || command.length === 0) {
       return {
@@ -66,8 +66,8 @@ export default class LifecycleScriptHandler implements IActionHandler {
     const phase = ctx.action.kind === 'terminate' ? 'terminate' : 'save';
     const command =
       phase === 'save'
-        ? ctx.execution.dtConfig.lifecycleCommands!.save!
-        : ctx.execution.dtConfig.lifecycleCommands!.terminate!;
+        ? ctx.execution.dtConfig.manifest.lifecycle.save!
+        : ctx.execution.dtConfig.manifest.lifecycle.terminate!;
     const adapter = this.adapterRegistry.get(ctx.execution.computeProviderKind);
 
     const res = await adapter.runScript!({

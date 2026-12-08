@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { AppError } from '../../common/errors/app.error.js';
 import { CONFIG_SERVICE, type IConfig } from '../../config/config.interface.js';
-import type { GitStoreLocator } from '../../dt-configuration/index.js';
+import type { GitSource } from '../../dt-configuration/index.js';
 import {
   packLocalPath,
   sanitizeRelativePath,
@@ -31,13 +31,13 @@ interface PreparedRepo {
 }
 
 interface ItemLocation {
-  readonly item: StagedSourceItem<GitStoreLocator>;
+  readonly item: StagedSourceItem<GitSource>;
   readonly repo: PreparedRepo;
   readonly sourcePath: string;
 }
 
-function credentialGroupKey(item: StagedSourceItem<GitStoreLocator>): string {
-  const ref = item.artifact.credentialRef;
+function credentialGroupKey(item: StagedSourceItem<GitSource>): string {
+  const ref = item.artifact.source.credentialRef;
   if (ref !== undefined) {
     return `ref:${ref.scope}:${ref.name}`;
   }
@@ -74,7 +74,7 @@ async function resolveVerifiedSubpath(
 }
 
 @Injectable()
-export default class GitAssetSource implements IAssetSource<GitStoreLocator> {
+export default class GitAssetSource implements IAssetSource<GitSource> {
   readonly kind = 'git' as const;
 
   constructor(
@@ -83,16 +83,22 @@ export default class GitAssetSource implements IAssetSource<GitStoreLocator> {
   ) {}
 
   async prepareBatch(
-    items: readonly StagedSourceItem<GitStoreLocator>[],
+    items: readonly StagedSourceItem<GitSource>[],
     ctx: AssetBatchContext,
   ): Promise<IPreparedAssetBatch> {
-    const groups = new Map<string, StagedSourceItem<GitStoreLocator>[]>();
+    const groups = new Map<string, StagedSourceItem<GitSource>[]>();
     for (const item of items) {
       assertHttpsGitUrl(item.artifact.source.uri);
       if (item.artifact.source.subpath !== undefined) {
         sanitizeRelativePath(item.artifact.source.subpath);
       }
-      const key = `${item.artifact.source.uri}\0${item.artifact.source.ref ?? ''}\0${credentialGroupKey(item)}`;
+      const key = [
+        item.artifact.source.uri,
+        item.artifact.source.branch ?? '',
+        item.artifact.source.tag ?? '',
+        item.artifact.source.commit ?? '',
+        credentialGroupKey(item),
+      ].join('\0');
       const list = groups.get(key) ?? [];
       list.push(item);
       groups.set(key, list);
@@ -128,7 +134,9 @@ export default class GitAssetSource implements IAssetSource<GitStoreLocator> {
           first.artifact.source.uri,
           repoDir,
           {
-            ref: first.artifact.source.ref,
+            branch: first.artifact.source.branch,
+            tag: first.artifact.source.tag,
+            commit: first.artifact.source.commit,
             sparseSubpaths,
             credential: first.credential,
             timeoutMs: this.config.getAssets().gitTimeoutMs,
@@ -169,7 +177,7 @@ export default class GitAssetSource implements IAssetSource<GitStoreLocator> {
           );
         }
         await streamTarToDeliverer(deliver, (pack) =>
-          packLocalPath(pack, loc.sourcePath, loc.item.artifact.mountPath, {
+          packLocalPath(pack, loc.sourcePath, loc.item.artifact.targetPath, {
             uid: ctx.uid,
             gid: ctx.gid,
             tracker: ctx.tracker,

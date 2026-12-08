@@ -3,9 +3,14 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import { Controller, Get, HttpCode, HttpStatus, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
+  ASSET_V1ALPHA1_SCHEMA,
+  createDefaultV1Alpha1Parsers,
   DT_CONFIGURATION_INTERPRETER,
   DtConfigurationInterpreter,
-  type IDtConfigSchemaParser,
+  getStagedAssets,
+  type IDtPartSchemaParser,
+  INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+  MANIFEST_V1ALPHA1_SCHEMA,
   type NormalizedDtConfig,
 } from '../../../src/dt-configuration/index.js';
 import type { ExecutionDetailsDto } from '../../../src/executions/index.js';
@@ -16,6 +21,7 @@ import {
   type IComputeProviderAdapter,
 } from '../../../src/provider-adapters/index.js';
 import type { ProviderKind } from '../../../src/provider-registry/index.js';
+import type { DtConfigPayload } from '../fixtures/dt-fixtures.js';
 import {
   buildFixtureForProvider,
   ensureProviderReady,
@@ -62,27 +68,31 @@ class MockNf19Controller {
       'mock-provider' as unknown as ProviderKind,
     );
     const dummyConfig: NormalizedDtConfig = {
-      schemaVersion: '0.1-alpha',
-      metadata: { dtId: 'nf19-dt', version: '1.0.0' },
-      stagedArtifacts: [],
-      runtimeConnections: [],
-      runtimeParameters: {},
-      compute: {
-        platform: 'DOCKER',
-        mode: 'ONE_OFF',
+      manifest: {
+        id: 'nf19-dt',
+        version: '1.0.0',
+        mode: 'one_off',
+        lifecycle: { execute: ['/dt/run.sh'] },
+      },
+      assets: [],
+      infrastructure: {
+        image: 'alpine:3.21',
         timeouts: {
-          stagingTimeoutSec: 10,
+          stagingSec: 10,
           maxRuntimeSec: 30,
-          saveTimeoutSec: 10,
-          terminateTimeoutSec: 10,
+          saveSec: 10,
+          terminateSec: 10,
         },
       },
-      rawDocument: {},
+      externalServices: [],
+      physicalTwins: [],
+      rawDocuments: [],
     };
     const snapshot = {
       computeProviderId: 'nf19-prov-1',
       name: 'mock-provider-instance',
       providerKind: 'docker' as const,
+      maxJobDurationSec: 0,
       config: { url: 'http://mock.local:2375', defaultUser: '1000:1000' },
       capabilities: {},
     };
@@ -714,52 +724,55 @@ Then(
 Given(
   'an alternative DT configuration parser\\/translator producing the internal domain configuration is supplied',
   function (this: AcceptanceWorld) {
-    const altParser: IDtConfigSchemaParser = {
-      schemaVersion: '2.0-alt',
+    const altManifestParser: IDtPartSchemaParser = {
+      schema: 'dtaas/dt/manifest/v2alt',
+      part: 'manifest',
       jsonSchema: () => ({ type: 'object' }),
       parse: (raw) => ({
-        schemaVersion: '2.0-alt',
-        metadata: {
-          dtId: String(raw.twinName ?? 'alt-twin'),
+        part: 'manifest',
+        value: {
+          id: String(raw.twinName ?? 'alt-twin'),
           version: '2.0.0',
+          mode: 'one_off',
+          workingDir: '/dt',
+          lifecycle: { execute: ['/dt/run.sh'] },
         },
-        stagedArtifacts: [
-          {
-            name: 'alt-dt',
-            assetType: 'dt',
-            mountPath: '/dt',
-            source: {
-              kind: 'inline',
-              files: { 'run.sh': '#!/bin/sh\necho "ALT_FORMAT_OK"\n' },
-            },
-          },
-        ],
-        runtimeConnections: [],
-        runtimeParameters: {},
-        compute: {
-          platform: 'DOCKER',
-          mode: 'ONE_OFF',
-          runtimeImage: 'alpine:3.21',
-          timeouts: {
-            stagingTimeoutSec: 30,
-            maxRuntimeSec: 60,
-            saveTimeoutSec: 15,
-            terminateTimeoutSec: 15,
-          },
-        },
-        lifecycleCommands: { execute: ['/dt/run.sh'] },
-        rawDocument: { ...raw },
       }),
     };
 
-    const interpreter = new DtConfigurationInterpreter([altParser]);
+    const interpreter = new DtConfigurationInterpreter([
+      ...createDefaultV1Alpha1Parsers(),
+      altManifestParser,
+    ]);
     this.executionsByKey.set(
       'nf20Normalized',
       JSON.stringify(
-        interpreter.interpret({
-          schemaVersion: '2.0-alt',
-          twinName: 'alt-dt-demo',
-        }),
+        interpreter.interpret([
+          {
+            schema: 'dtaas/dt/manifest/v2alt',
+            twinName: 'alt-dt-demo',
+          },
+          {
+            schema: ASSET_V1ALPHA1_SCHEMA,
+            name: 'alt-dt',
+            mode: 'stage',
+            targetPath: '/dt',
+            source: {
+              type: 'inline',
+              files: { 'run.sh': '#!/bin/sh\necho "ALT_FORMAT_OK"\n' },
+            },
+          },
+          {
+            schema: INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+            image: 'alpine:3.21',
+            timeouts: {
+              stagingSec: 30,
+              maxRuntimeSec: 60,
+              saveSec: 15,
+              terminateSec: 15,
+            },
+          },
+        ]),
       ),
     );
   },
@@ -771,42 +784,52 @@ When(
     const normalized = JSON.parse(
       this.executionsByKey.get('nf20Normalized') ?? '{}',
     ) as NormalizedDtConfig;
-    assert.equal(normalized.schemaVersion, '2.0-alt');
-    assert.equal(normalized.metadata.dtId, 'alt-dt-demo');
+    assert.equal(normalized.manifest.id, 'alt-dt-demo');
 
     // Submit the translated internal domain fields cleanly to core API via Test module overriding DT_CONFIGURATION_INTERPRETER
-    const translatedAlpha = {
-      schemaVersion: '0.1-alpha',
-      metadata: normalized.metadata,
-      assets: {
-        lifecycle: normalized.lifecycleCommands,
-        items: normalized.stagedArtifacts.map((a) => ({
-          name: a.name,
-          assetType: a.assetType,
-          mode: 'stage',
-          mountPath: a.mountPath,
-          store:
-            a.source.kind === 'inline'
-              ? { type: 'inline', files: a.source.files }
-              : { type: 'inline', files: { 'run.sh': '#!/bin/sh\necho ok\n' } },
-        })),
+    const translatedV1Alpha1: DtConfigPayload = [
+      {
+        schema: MANIFEST_V1ALPHA1_SCHEMA,
+        id: normalized.manifest.id,
+        ...(normalized.manifest.version !== null
+          ? { version: normalized.manifest.version }
+          : {}),
+        mode: normalized.manifest.mode,
+        ...(normalized.manifest.workingDir !== undefined
+          ? { workingDir: normalized.manifest.workingDir }
+          : {}),
+        lifecycle: normalized.manifest.lifecycle,
       },
-      infrastructure: {
-        platform: normalized.compute.platform,
-        mode: normalized.compute.mode,
-        runtimeImage: normalized.compute.runtimeImage,
-        timeouts: normalized.compute.timeouts,
+      ...getStagedAssets(normalized).map((a) => ({
+        schema: ASSET_V1ALPHA1_SCHEMA,
+        name: a.name,
+        mode: 'stage',
+        targetPath: a.targetPath,
+        source:
+          a.source.type === 'inline'
+            ? { type: 'inline', files: a.source.files }
+            : { type: 'inline', files: { 'run.sh': '#!/bin/sh\necho ok\n' } },
+      })),
+      {
+        schema: INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+        image: normalized.infrastructure.image,
+        timeouts: normalized.infrastructure.timeouts,
       },
-    };
+    ];
     const moduleRef = await Test.createTestingModule({
       providers: [
         {
           provide: DT_CONFIGURATION_INTERPRETER,
           useValue: new DtConfigurationInterpreter([
+            ...createDefaultV1Alpha1Parsers(),
             {
-              schemaVersion: '2.0-alt',
+              schema: 'dtaas/dt/manifest/v2alt',
+              part: 'manifest',
               jsonSchema: () => ({ type: 'object' }),
-              parse: () => normalized,
+              parse: () => ({
+                part: 'manifest',
+                value: normalized.manifest,
+              }),
             },
           ]),
         },
@@ -815,14 +838,24 @@ When(
     const injectedInterpreter = moduleRef.get<DtConfigurationInterpreter>(
       DT_CONFIGURATION_INTERPRETER,
     );
-    const parsedFromDi = injectedInterpreter.interpret({
-      schemaVersion: '2.0-alt',
-      twinName: 'alt-dt-demo',
-    });
-    assert.equal(parsedFromDi.lifecycleCommands?.execute?.[0], '/dt/run.sh');
+    const parsedFromDi = injectedInterpreter.interpret([
+      {
+        schema: 'dtaas/dt/manifest/v2alt',
+        twinName: 'alt-dt-demo',
+      },
+      {
+        schema: INFRASTRUCTURE_V1ALPHA1_SCHEMA,
+        image: 'alpine:3.21',
+      },
+    ]);
+    assert.equal(parsedFromDi.manifest.lifecycle.execute[0], '/dt/run.sh');
     await moduleRef.close();
 
-    const execId = await submitExecutionConfig(this, 'alice', translatedAlpha);
+    const execId = await submitExecutionConfig(
+      this,
+      'alice',
+      translatedV1Alpha1,
+    );
     await this.waitForExecution(
       'alice',
       execId,

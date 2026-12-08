@@ -17,6 +17,7 @@ function makeSnapshot(): ComputeProviderSnapshot {
     computeProviderId: 'cp-docker',
     name: 'local-docker',
     providerKind: 'docker',
+    maxJobDurationSec: 0,
     config: {
       url: 'http://docker-socket-proxy:2375',
       defaultUser: '1000:1000',
@@ -27,43 +28,44 @@ function makeSnapshot(): ComputeProviderSnapshot {
 
 function makeDtConfig(withConn = true): NormalizedDtConfig {
   return {
-    schemaVersion: '0.1-alpha',
-    metadata: { dtId: 'dt-1', version: '1.0.0' },
-    stagedArtifacts: [
+    manifest: {
+      id: 'dt-1',
+      version: '1.0.0',
+      mode: 'one_off',
+      workingDir: '/dt',
+      lifecycle: {
+        execute: ['python', '/dt/run.py'],
+        save: ['/dt/save.sh'],
+      },
+      ...(withConn ? { parameters: { stepSec: 1 } } : {}),
+    },
+    assets: [
       {
         name: 'code',
-        assetType: 'dt',
-        mountPath: '/dt',
-        source: { kind: 'inline', files: { 'run.py': 'print(1)' } },
+        mode: 'stage',
+        targetPath: '/dt',
+        source: { type: 'inline', files: { 'run.py': 'print(1)' } },
       },
     ],
-    runtimeConnections: withConn
+    infrastructure: {
+      image: 'python:3.12-slim',
+      timeouts: {
+        stagingSec: 60,
+        maxRuntimeSec: 300,
+        saveSec: 30,
+        terminateSec: 30,
+      },
+    },
+    externalServices: withConn
       ? [
           {
-            alias: 'influx',
-            origin: 'external_service',
-            kind: 'influxdb',
+            name: 'influx',
             endpoint: 'https://influx.lab.example.org:8086',
           },
         ]
       : [],
-    runtimeParameters: withConn ? { stepSec: 1 } : {},
-    compute: {
-      platform: 'DOCKER',
-      mode: 'ONE_OFF',
-      runtimeImage: 'python:3.12-slim',
-      timeouts: {
-        stagingTimeoutSec: 60,
-        maxRuntimeSec: 300,
-        saveTimeoutSec: 30,
-        terminateTimeoutSec: 30,
-      },
-    },
-    lifecycleCommands: {
-      execute: ['python', '/dt/run.py'],
-      save: ['/dt/save.sh'],
-    },
-    rawDocument: {},
+    physicalTwins: [],
+    rawDocuments: [],
   };
 }
 
