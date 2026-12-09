@@ -1,13 +1,14 @@
 import type { OwnerType, ReadScopeFilter } from '../../src/auth/index.js';
-import { AppError } from '../../src/common/errors/app.error.js';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
-import type {
-  ComputeProviderPatch,
-  ComputeProviderRecord,
-  IComputeProviderRepository,
-  InsertComputeProviderInput,
-  ProviderListScope,
-  SyncComputeProviderInput,
+import {
+  ComputeProviderAlreadyExistsError,
+  ComputeProviderNotFoundError,
+  type ComputeProviderPatch,
+  type ComputeProviderRecord,
+  type IComputeProviderRepository,
+  type InsertComputeProviderInput,
+  type ProviderListScope,
+  type SyncComputeProviderInput,
 } from '../../src/provider-registry/index.js';
 
 export default class InMemoryComputeProviderRepository implements IComputeProviderRepository {
@@ -84,10 +85,7 @@ export default class InMemoryComputeProviderRepository implements IComputeProvid
       entry.name,
     );
     if (dup) {
-      throw new AppError(
-        'conflict',
-        `Compute provider "${entry.name}" already exists in this scope`,
-      );
+      throw new ComputeProviderAlreadyExistsError(entry.name);
     }
     const record: ComputeProviderRecord = {
       id: entry.id,
@@ -190,7 +188,7 @@ export default class InMemoryComputeProviderRepository implements IComputeProvid
   ): Promise<ComputeProviderRecord> {
     const current = this.providers.get(id);
     if (!current) {
-      throw new AppError('not_found', 'Compute provider was not found');
+      throw new ComputeProviderNotFoundError();
     }
     const updated: ComputeProviderRecord = {
       ...current,

@@ -1,5 +1,6 @@
 export { ArchiveBudgetTracker } from './asset-archive.builder.js';
 export { default as AssetStagerService } from './asset-stager.service.js';
+export { AssetSourceUnavailableError } from './assets.errors.js';
 export { default as AssetsModule } from './assets.module.js';
 export {
   ASSETS_GIT_EXEC,

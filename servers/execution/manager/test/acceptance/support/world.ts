@@ -4,7 +4,7 @@ import type {
   ExecutionDetailsDto,
   ExecutionSummaryDto,
 } from '../../../src/executions/index.js';
-import type { ExecutionDomainEvent } from '../../../src/mqtt/index.js';
+import type { SerializedExecutionEvent } from '../../../src/mqtt/index.js';
 import {
   COMPOSE_NETWORK_CONTROL,
   DOCKER_TLS_CONTAINER,
@@ -32,7 +32,7 @@ export interface HttpResponseRecord {
 
 export interface ReceivedMqttEvent {
   readonly topic: string;
-  readonly event: ExecutionDomainEvent;
+  readonly event: SerializedExecutionEvent;
 }
 
 export class AcceptanceWorld extends World {
@@ -60,7 +60,6 @@ export class AcceptanceWorld extends World {
   lastExecutionId: string | undefined;
   secondExecutionId: string | undefined;
   lastSaveActionId: string | undefined;
-  lastOpenApiDoc: Record<string, unknown> | undefined;
   savedContainerStartedAt: string | undefined;
   selectedProviderName = 'platform-docker';
   private mqttClient: MqttClient | undefined;
@@ -130,7 +129,7 @@ export class AcceptanceWorld extends World {
       try {
         const event = JSON.parse(
           payload.toString('utf8'),
-        ) as ExecutionDomainEvent;
+        ) as SerializedExecutionEvent;
         this.mqttEvents.push({ topic, event });
       } catch {
         // ignore non-json broker payloads

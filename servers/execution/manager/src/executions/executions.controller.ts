@@ -14,11 +14,11 @@ import {
 import { type CallerIdentity, CurrentCaller } from '../auth/index.js';
 import { AppError } from '../common/errors/app.error.js';
 import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
-import ExecutionsService from './executions.service.js';
 import type {
   ExecutionDetailsDto,
   ExecutionSummaryDto,
-} from './executions.types.js';
+} from './dto/executions.dto.js';
+import ExecutionsService from './executions.service.js';
 
 interface ResponseLike {
   setHeader(name: string, value: string): void;

@@ -1,6 +1,5 @@
-import type { ExecutionDomainEvent } from '../../mqtt/index.js';
+import type { ExecutionDomainEvent } from '../domain/execution-events.js';
 import type { ExecutionActionKind } from '../executions.types.js';
-import type { IExecutionTx } from './execution-repository.interface.js';
 
 export interface ActionJobPayload {
   readonly actionId: string;
@@ -35,26 +34,27 @@ export interface ExecutionJobHandlers {
   readonly onGrantRevoke: (payload: GrantRevokeJobPayload) => Promise<void>;
 }
 
+export interface ExecutionActionRequest {
+  readonly actionId: string;
+  readonly executionId: string;
+  readonly kind: ExecutionActionKind;
+  readonly computeProviderId: string;
+  readonly timeoutSec: number;
+}
+
+export interface ExecutionObservationRequest {
+  readonly executionId: string;
+  readonly computeProviderId: string;
+}
+
+export interface IExecutionOutbox {
+  enqueueAction(request: ExecutionActionRequest): Promise<void>;
+  enqueueObservation(request: ExecutionObservationRequest): Promise<void>;
+  cancelAction(actionId: string): Promise<void>;
+  enqueueEvent(event: ExecutionDomainEvent): Promise<void>;
+  enqueueGrantRevoke(executionId: string): Promise<void>;
+}
+
 export interface IJobQueue {
-  enqueueAction(
-    tx: IExecutionTx,
-    payload: ActionJobPayload,
-    providerId: string,
-    expireInSec?: number,
-  ): Promise<string | null>;
-  enqueueObservation(
-    tx: IExecutionTx | null,
-    executionId: string,
-    providerId: string,
-  ): Promise<string | null>;
-  enqueueEvent(
-    tx: IExecutionTx,
-    event: ExecutionDomainEvent,
-  ): Promise<string | null>;
-  enqueueGrantRevoke(
-    tx: IExecutionTx,
-    executionId: string,
-  ): Promise<string | null>;
-  cancelAction(jobId: string): Promise<void>;
   registerWorkers(handlers: ExecutionJobHandlers): Promise<void>;
 }

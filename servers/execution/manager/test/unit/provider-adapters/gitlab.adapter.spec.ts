@@ -7,12 +7,15 @@ import {
   describe,
   expect,
   it,
+  jest,
 } from '@jest/globals';
 import type { IConfig } from '../../../src/config/config.interface.js';
 import type { NormalizedDtConfig } from '../../../src/dt-configuration/index.js';
 import {
   GitLabClient,
   GitLabComputeProviderAdapter,
+  type IGitLabClient,
+  type ReleaseResult,
 } from '../../../src/provider-adapters/index.js';
 import type { ComputeProviderSnapshot } from '../../../src/provider-registry/index.js';
 
@@ -237,14 +240,17 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
     force500Once = false;
   });
 
-  function makeAdapter(): GitLabComputeProviderAdapter {
+  function makeAdapter(gitlab?: IGitLabClient): GitLabComputeProviderAdapter {
     const cfg = {
       getExecutions: () => ({
         observeTimeoutSec: 5,
         gitlabClockSkewSec: 60,
       }),
     } as unknown as IConfig;
-    return new GitLabComputeProviderAdapter(new GitLabClient(cfg), cfg);
+    return new GitLabComputeProviderAdapter(
+      gitlab ?? new GitLabClient(cfg),
+      cfg,
+    );
   }
 
   function makeSnapshot(
@@ -678,5 +684,75 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
       outcome: 'released',
       releasedHandles: ['dtaas/runner:888888'],
     });
+  });
+
+  it('stops waiting for a cancelled pipeline after a bounded time and reports it as unreachable', async () => {
+    jest.useFakeTimers();
+    const controller = new AbortController();
+    const adapter = makeAdapter({
+      getPipeline: async () => ({ id: 42, status: 'running' }),
+      cancelPipeline: async () => ({ id: 42, status: 'canceling' }),
+    } as unknown as IGitLabClient);
+    let result: ReleaseResult | undefined;
+    const pending = adapter
+      .release({
+        executionId: 'exec-1',
+        config: makeConfig(),
+        snapshot: makeSnapshot(),
+        secrets: { compute_provider: { kind: 'token', token: 'glpat-valid' } },
+        resources: [
+          { kind: 'GITLAB_PIPELINE', platformHandle: 'dtaas/runner:42' },
+        ],
+        signal: controller.signal,
+      })
+      .then(
+        (value) => {
+          result = value;
+        },
+        () => undefined,
+      );
+    try {
+      await jest.advanceTimersByTimeAsync(11_000);
+      expect(result).toMatchObject({
+        outcome: 'unreachable',
+        detail: expect.stringContaining('not terminal'),
+      });
+    } finally {
+      controller.abort();
+      await pending;
+      jest.useRealTimers();
+    }
+  });
+
+  it('reports a request timeout during a body read as unreachable when the caller did not abort', async () => {
+    const adapter = makeAdapter();
+    const timeout = Object.assign(new Error('The operation timed out'), {
+      name: 'TimeoutError',
+    });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start: (controller) => controller.error(timeout),
+          }),
+        ),
+    );
+    try {
+      const result = await adapter.start({
+        executionId: 'exec-gl-body-timeout',
+        config: makeConfig(),
+        snapshot: makeSnapshot(),
+        secrets: { compute_provider: { kind: 'token', token: 'glpat-valid' } },
+        resources: [],
+        priorAttemptedMutation: false,
+        firstAttemptAt: new Date(),
+        signal: new AbortController().signal,
+        markAttemptedMutation: async () => {},
+        recordResource: async () => {},
+      });
+      expect(result).toMatchObject({ outcome: 'unreachable' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

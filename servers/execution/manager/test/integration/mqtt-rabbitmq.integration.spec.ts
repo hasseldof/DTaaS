@@ -56,7 +56,7 @@ describeLive('RabbitMQ MQTT 3.1.1 live integration', () => {
       expect(adapter.isConnected()).toBe(true);
 
       const executionId = generateUuidV7();
-      const now = new Date().toISOString();
+      const now = new Date();
 
       await publisher.publish({
         eventId: generateUuidV7(),

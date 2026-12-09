@@ -23,6 +23,10 @@ export interface IComputeProviderAdapter {
   release(ctx: ProviderReleaseContext): Promise<ReleaseResult>;
 }
 
+export interface IProviderCapabilitiesLookup {
+  getCapabilities(kind: ProviderKind): ProviderCapabilities;
+}
+
 export interface IComputeProviderAdapterRegistry {
   get(kind: ProviderKind): IComputeProviderAdapter;
 }

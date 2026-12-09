@@ -2,15 +2,33 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from '@jest/globals';
-import { AccessPolicy, HttpAuthzMapper } from '../../../src/auth/index.js';
-import { AppError } from '../../../src/common/errors/app.error.js';
-import type { IConfig } from '../../../src/config/config.interface.js';
+import type { Provider } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import {
-  CredentialsService,
+  AccessPolicy,
+  AUTHORIZATION_POLICY,
+  HttpAuthzMapper,
+} from '../../../src/auth/index.js';
+import { AppError } from '../../../src/common/errors/app.error.js';
+import { CLOCK_TOKEN } from '../../../src/common/utils/clock.js';
+import {
+  CONFIG_SERVICE,
+  type IConfig,
+} from '../../../src/config/config.interface.js';
+import CredentialsService from '../../../src/credentials/credentials.service.js';
+import {
+  COMPUTE_PROVIDER_CREDENTIAL_CHECK,
+  CREDENTIAL_READ_REPOSITORY,
+  CREDENTIAL_UNIT_OF_WORK,
   type IComputeProviderCredentialCheck,
   InMemorySecretStore,
+  SECRET_STORE,
+  SecretWriteConflictError,
 } from '../../../src/credentials/index.js';
-import InMemoryCredentialRepository from '../../support/in-memory-credential.repository.js';
+import InMemoryCredentialRepository, {
+  InMemoryCredentialUnitOfWork,
+  InMemoryExecutionGrantRepository,
+} from '../../support/in-memory-credential.repository.js';
 import InMemoryCredentialPurgeQueue from '../../support/in-memory-credential-purge.queue.js';
 
 describe('CredentialsService', () => {
@@ -18,13 +36,18 @@ describe('CredentialsService', () => {
   const bob = { sub: 'bob' };
 
   let repo: InMemoryCredentialRepository;
+  let grantsRepo: InMemoryExecutionGrantRepository;
+  let uow: InMemoryCredentialUnitOfWork;
   let store: InMemorySecretStore;
   let purgeQueue: InMemoryCredentialPurgeQueue;
   let providerReferencedIds: Set<string>;
   let nowMs: number;
   let credentialsFile: string | undefined;
 
-  function makeService(customStore?: InMemorySecretStore): CredentialsService {
+  function makeService(
+    customStore?: InMemorySecretStore,
+    customProviderCheck?: IComputeProviderCredentialCheck,
+  ): CredentialsService {
     const config = {
       getCredentials: () => ({
         storeKind: 'memory',
@@ -46,20 +69,22 @@ describe('CredentialsService', () => {
 
     return new CredentialsService(
       repo,
+      uow,
       customStore ?? store,
-      purgeQueue,
       new AccessPolicy(),
       new HttpAuthzMapper(),
       config,
       { now: () => new Date(nowMs) },
-      providerCheck,
+      customProviderCheck ?? providerCheck,
     );
   }
 
   beforeEach(() => {
     repo = new InMemoryCredentialRepository();
+    grantsRepo = new InMemoryExecutionGrantRepository();
     store = new InMemorySecretStore();
     purgeQueue = new InMemoryCredentialPurgeQueue();
+    uow = new InMemoryCredentialUnitOfWork(repo, grantsRepo, purgeQueue);
     providerReferencedIds = new Set();
     nowMs = Date.parse('2026-12-01T10:00:00.000Z');
     repo.setNowProvider(() => nowMs);
@@ -117,49 +142,34 @@ describe('CredentialsService', () => {
       payload: { kind: 'token', token: 'SECRET-DOCKER-CERT' },
     });
 
-    // 1. Referenced by active execution grant -> 409
-    await repo.withTransaction((tx) =>
-      repo.insertGrant(tx, 'exec-1', new Date(nowMs), [
-        {
-          executionId: 'exec-1',
-          bindingKey: 'compute_provider',
-          credentialMetadataId: cred.id,
-          domain: 'compute_provider',
-        },
-      ]),
-    );
+    // 1. Referenced by active execution grant -> 409 and deletion reservation rolled back
+    await grantsRepo.create('exec-1', new Date(nowMs), [
+      {
+        executionId: 'exec-1',
+        bindingKey: 'compute_provider',
+        credentialMetadataId: cred.id,
+        domain: 'compute_provider',
+      },
+    ]);
     await expect(service.delete(alice, cred.id)).rejects.toMatchObject({
       status: 409,
     });
+    expect((await repo.findById(cred.id))?.deletingAt).toBeNull();
 
     // Revoke grant, now referenced by compute provider -> 409 & marker cleared outside rolling-back TX
-    await repo.revokeGrant(null, 'exec-1', new Date(nowMs + 1000));
+    await grantsRepo.revoke('exec-1', new Date(nowMs + 1000));
     providerReferencedIds.add(cred.id);
-    let txThrewOnClear = false;
-    const origWithTx = repo.withTransaction.bind(repo);
-    const spyWithTx: typeof repo.withTransaction = async (fn) => {
-      try {
-        return await origWithTx(fn);
-      } catch (err) {
-        txThrewOnClear = true;
-        throw err;
-      }
-    };
-    const origFn = repo.withTransaction;
-    repo.withTransaction = spyWithTx;
     await expect(service.delete(alice, cred.id)).rejects.toMatchObject({
       status: 409,
     });
-    repo.withTransaction = origFn;
-    expect(txThrewOnClear).toBe(false);
-    expect((await repo.findMetadataById(null, cred.id))?.deletingAt).toBeNull();
+    expect((await repo.findById(cred.id))?.deletingAt).toBeNull();
 
     // 2. Expired marker takeover during external provider check -> TX 2 loses fence -> 409
     providerReferencedIds.delete(cred.id);
     const racingService = new CredentialsService(
       repo,
+      uow,
       store,
-      purgeQueue,
       new AccessPolicy(),
       new HttpAuthzMapper(),
       {
@@ -179,7 +189,9 @@ describe('CredentialsService', () => {
       {
         isCredentialReferenced: async (id) => {
           nowMs += 31_000; // marker expires while slow external check runs
-          await repo.withTransaction((tx) => repo.markDeleting(tx, id, 30));
+          await uow.run(({ credentials }) =>
+            credentials.acquireDeletionReservation(id, 30),
+          );
           return false;
         },
       },
@@ -187,6 +199,7 @@ describe('CredentialsService', () => {
     await expect(racingService.delete(alice, cred.id)).rejects.toBeInstanceOf(
       AppError,
     );
+    expect(purgeQueue.enqueued).toEqual([]);
 
     // Clear stale marker after TTL and perform clean delete + purge
     nowMs += 31_000;
@@ -199,6 +212,91 @@ describe('CredentialsService', () => {
     await service.purgeDeletedSecret(cred.id);
     expect(store.has(secretRef)).toBe(false);
     expect(repo.getRawStored(cred.id)?.purgedAt).not.toBeNull();
+  });
+
+  it('clears the deletion reservation when the provider reference check throws', async () => {
+    const failure = new Error('providers database unavailable');
+    const service = makeService(undefined, {
+      isCredentialReferenced: async () => {
+        throw failure;
+      },
+    });
+    const cred = await service.enroll(alice, {
+      name: 'alice-cred',
+      domain: 'compute_provider',
+      payload: { kind: 'token', token: 'SECRET-DOCKER-CERT' },
+    });
+
+    await expect(service.delete(alice, cred.id)).rejects.toBe(failure);
+    expect((await repo.findById(cred.id))?.deletingAt).toBeNull();
+  });
+
+  it('rejects rotation (409) without touching the secret store while deletion is in progress', async () => {
+    const service = makeService();
+    const cred = await service.enroll(alice, {
+      name: 'alice-token',
+      domain: 'external_service',
+      payload: { kind: 'token', token: 'SECRET-TOKEN-1' },
+    });
+    await uow.run(({ credentials }) =>
+      credentials.acquireDeletionReservation(cred.id, 30),
+    );
+
+    await expect(
+      service.rotate(alice, cred.id, {
+        kind: 'token',
+        token: 'SECRET-TOKEN-2',
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    const secretRef = repo.getRawStored(cred.id)!.secretRef;
+    expect((await store.read(secretRef, 'token')).version).toBe(1);
+  });
+
+  it('cannot be wired without the compute-provider reference check, so the delete guard is never skipped', async () => {
+    const providers: Provider[] = [
+      CredentialsService,
+      HttpAuthzMapper,
+      { provide: CREDENTIAL_READ_REPOSITORY, useValue: repo },
+      { provide: CREDENTIAL_UNIT_OF_WORK, useValue: uow },
+      { provide: SECRET_STORE, useValue: store },
+      { provide: AUTHORIZATION_POLICY, useValue: new AccessPolicy() },
+      { provide: CONFIG_SERVICE, useValue: {} },
+      { provide: CLOCK_TOKEN, useValue: { now: () => new Date(nowMs) } },
+    ];
+
+    await expect(
+      Test.createTestingModule({ providers }).compile(),
+    ).rejects.toThrow(/COMPUTE_PROVIDER_CREDENTIAL_CHECK/);
+    const wired = await Test.createTestingModule({
+      providers: [
+        ...providers,
+        {
+          provide: COMPUTE_PROVIDER_CREDENTIAL_CHECK,
+          useValue: { isCredentialReferenced: async () => false },
+        },
+      ],
+    }).compile();
+    expect(wired.get(CredentialsService)).toBeInstanceOf(CredentialsService);
+  });
+
+  it('rejects rotation as a conflict without recreating a secret the purge already removed', async () => {
+    const service = makeService();
+    const cred = await service.enroll(alice, {
+      name: 'alice-token',
+      domain: 'external_service',
+      payload: { kind: 'token', token: 'SECRET-TOKEN-1' },
+    });
+    const secretRef = repo.getRawStored(cred.id)!.secretRef;
+    await store.deleteManaged!(secretRef);
+
+    await expect(
+      service.rotate(alice, cred.id, {
+        kind: 'token',
+        token: 'SECRET-TOKEN-2',
+      }),
+    ).rejects.toBeInstanceOf(SecretWriteConflictError);
+    expect(store.has(secretRef)).toBe(false);
+    expect((await repo.findById(cred.id))?.secretVersion).toBe(1);
   });
 
   it('syncs platform-credentials.yaml and protects config credentials from REST mutation (403)', async () => {
@@ -232,7 +330,6 @@ describe('CredentialsService', () => {
       const visible = await service.list(alice, 'all');
       expect(visible.map((c) => c.name)).toEqual(['shared-assets']);
       const hiddenProviderCred = await repo.findActiveByName(
-        null,
         'platform',
         null,
         'shared-gitlab',

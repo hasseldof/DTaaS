@@ -14,7 +14,9 @@ import type {
 } from '../model.js';
 import {
   credentialRefSchema,
+  EMBEDDED_CREDENTIALS_MESSAGE,
   gitSourceSchema,
+  hasNoEmbeddedCredentials,
   httpSourceSchema,
   inlineSourceSchema,
   isValidEndpointUri,
@@ -120,10 +122,12 @@ const externalServiceV1Alpha1Schema = z
   .object({
     schema: z.literal(EXTERNAL_SERVICE_V1ALPHA1_SCHEMA),
     name: nonEmptyStringSchema,
-    endpoint: nonEmptyStringSchema.refine(
-      isValidEndpointUri,
-      'External service endpoint must be a valid URI with a hostname',
-    ),
+    endpoint: nonEmptyStringSchema
+      .refine(
+        isValidEndpointUri,
+        'External service endpoint must be a valid URI with a hostname',
+      )
+      .refine(hasNoEmbeddedCredentials, EMBEDDED_CREDENTIALS_MESSAGE),
     config: z.record(z.string(), z.unknown()).optional(),
     credentialRef: credentialRefSchema.optional(),
   })
@@ -137,6 +141,7 @@ const ptConnectionV1Alpha1Schema = z
         isValidEndpointUri,
         'Physical twin endpoint must be a valid URI with a hostname',
       )
+      .refine(hasNoEmbeddedCredentials, EMBEDDED_CREDENTIALS_MESSAGE)
       .optional(),
     credentialRef: credentialRefSchema.optional(),
     config: z.record(z.string(), z.unknown()).optional(),

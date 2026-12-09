@@ -46,6 +46,8 @@ const PRE_RUN_JOB_STATUSES = new Set([
   'pending',
 ]);
 const CANCEL_POLL_INTERVAL_MS = 250;
+// Shorter than the default stop timeout, so an unconfirmed cancel ends as a retryable outcome.
+const CANCEL_WAIT_TIMEOUT_MS = 10_000;
 
 interface ParsedPipelineHandle {
   readonly project: string;
@@ -54,14 +56,6 @@ interface ParsedPipelineHandle {
 
 interface GitLabTraceCursor {
   readonly jobs: Record<string, number>;
-}
-
-function isAbortError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  return (
-    error instanceof Error &&
-    (error.name === 'AbortError' || error.name === 'TimeoutError')
-  );
 }
 
 function formatPipelineHandle(project: string, pipelineId: number): string {
@@ -280,7 +274,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
 
       return { outcome: 'started', phase: 'pending' };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       const classified = classifyFailure(error, 'start_failed');
       if (classified.kind === 'unreachable') {
         return { outcome: 'unreachable', detail: classified.detail };
@@ -411,7 +405,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         activeLifecycleScriptHandles: [],
       };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (error instanceof GitLabHttpError && error.status === 404) {
         return {
           isReachable: true,
@@ -467,7 +461,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
       await this.cancelAndWaitAll(conn, pipelines, ctx.signal);
       return { outcome: 'stopped' };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       const classified = classifyFailure(error, 'release_failed');
       if (classified.kind === 'unreachable') {
         return { outcome: 'unreachable', detail: classified.detail };
@@ -529,7 +523,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         ),
       };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       const classified = classifyFailure(error, 'release_failed');
       if (classified.kind === 'unreachable') {
         return { outcome: 'unreachable', detail: classified.detail };
@@ -618,6 +612,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
       }
     }
 
+    const waitUntil = Date.now() + CANCEL_WAIT_TIMEOUT_MS;
     for (;;) {
       let allTerminal = true;
       for (const [key, target] of allTargets.entries()) {
@@ -642,6 +637,11 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         }
       }
       if (allTerminal) return;
+      if (Date.now() >= waitUntil) {
+        throw new Error(
+          `GitLab pipelines were not terminal ${CANCEL_WAIT_TIMEOUT_MS / 1000} s after cancellation`,
+        );
+      }
       await delay(CANCEL_POLL_INTERVAL_MS, signal);
     }
   }

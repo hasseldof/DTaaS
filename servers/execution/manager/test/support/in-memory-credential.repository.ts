@@ -1,18 +1,28 @@
 import type { OwnerType, ReadScopeFilter } from '../../src/auth/index.js';
-import { AppError } from '../../src/common/errors/app.error.js';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
-import type {
-  ConfiguredCredentialEntry,
-  CredentialListScope,
-  CredentialPurgeTarget,
-  ExecutionGrantBindingRecord,
-  ExecutionGrantRecord,
-  ICredentialRepository,
-  ICredentialTx,
-  InsertCredentialMetadataInput,
-  StoredCredentialMetadata,
-  SyncConfiguredResult,
+import {
+  type ConfiguredCredentialEntry,
+  CredentialAlreadyExistsError,
+  type CredentialListScope,
+  CredentialNotFoundError,
+  type CredentialPurgeTarget,
+  type DeletionReservationResult,
+  type ExecutionGrantBindingRecord,
+  type ExecutionGrantRecord,
+  type ICredentialPurgeOutbox,
+  type ICredentialReadRepository,
+  type ICredentialTransaction,
+  type ICredentialUnitOfWork,
+  type IExecutionGrantReadRepository,
+  type InsertCredentialMetadataInput,
+  type StoredCredentialMetadata,
+  type SyncConfiguredResult,
 } from '../../src/credentials/index.js';
+import type {
+  ICredentialTxRepository,
+  IExecutionGrantTxRepository,
+} from '../../src/credentials/interfaces/credential-unit-of-work.interface.js';
+import type InMemoryCredentialPurgeQueue from './in-memory-credential-purge.queue.js';
 
 interface InternalMetadata extends StoredCredentialMetadata {
   secretRef: string;
@@ -23,13 +33,99 @@ interface InternalMetadata extends StoredCredentialMetadata {
   purgedAt: string | null;
 }
 
-export default class InMemoryCredentialRepository implements ICredentialRepository {
-  private readonly credentials = new Map<string, InternalMetadata>();
+export class InMemoryExecutionGrantRepository
+  implements IExecutionGrantReadRepository, IExecutionGrantTxRepository
+{
   private readonly grants = new Map<string, ExecutionGrantRecord>();
+
+  snapshot(): Map<string, ExecutionGrantRecord> {
+    return new Map(
+      [...this.grants.entries()].map(([k, v]) => [
+        k,
+        { ...v, bindings: [...v.bindings] },
+      ]),
+    );
+  }
+
+  restore(snap: Map<string, ExecutionGrantRecord>): void {
+    this.grants.clear();
+    for (const [k, v] of snap) {
+      this.grants.set(k, v);
+    }
+  }
+
+  async create(
+    executionId: string,
+    createdAt: Date,
+    bindings: readonly ExecutionGrantBindingRecord[],
+  ): Promise<void> {
+    this.grants.set(executionId, {
+      executionId,
+      createdAt: createdAt.toISOString(),
+      revokedAt: null,
+      bindings: [...bindings],
+    });
+  }
+
+  async findByExecutionId(
+    executionId: string,
+  ): Promise<ExecutionGrantRecord | undefined> {
+    const grant = this.grants.get(executionId);
+    return grant ? { ...grant, bindings: [...grant.bindings] } : undefined;
+  }
+
+  async revoke(executionId: string, revokedAt: Date): Promise<void> {
+    const grant = this.grants.get(executionId);
+    if (grant && grant.revokedAt === null) {
+      this.grants.set(executionId, {
+        ...grant,
+        revokedAt: revokedAt.toISOString(),
+      });
+    }
+  }
+
+  async countActiveBindings(credentialId: string): Promise<number> {
+    let count = 0;
+    for (const grant of this.grants.values()) {
+      if (grant.revokedAt !== null) continue;
+      count += grant.bindings.filter(
+        (b) => b.credentialMetadataId === credentialId,
+      ).length;
+    }
+    return count;
+  }
+
+  async findOrphanedIds(olderThan: Date): Promise<string[]> {
+    const cutoffMs = olderThan.getTime();
+    return [...this.grants.values()]
+      .filter(
+        (g) => g.revokedAt === null && Date.parse(g.createdAt) <= cutoffMs,
+      )
+      .map((g) => g.executionId);
+  }
+}
+
+export default class InMemoryCredentialRepository
+  implements ICredentialReadRepository, ICredentialTxRepository
+{
+  private readonly credentials = new Map<string, InternalMetadata>();
   private clockMs = () => Date.now();
 
   setNowProvider(fn: () => number): void {
     this.clockMs = fn;
+  }
+
+  snapshot(): Map<string, InternalMetadata> {
+    return new Map(
+      [...this.credentials.entries()].map(([k, v]) => [k, { ...v }]),
+    );
+  }
+
+  restore(snap: Map<string, InternalMetadata>): void {
+    this.credentials.clear();
+    for (const [k, v] of snap) {
+      this.credentials.set(k, v);
+    }
   }
 
   getRawStored(id: string): StoredCredentialMetadata | undefined {
@@ -37,25 +133,13 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
     return row ? { ...row } : undefined;
   }
 
-  async withTransaction<T>(fn: (tx: ICredentialTx) => Promise<T>): Promise<T> {
-    const tx: ICredentialTx = {
-      query: async () => ({ rows: [], rowCount: 0 }),
-      executeSql: async () => ({ rows: [] }),
-    };
-    return fn(tx);
-  }
-
-  async findMetadataById(
-    _tx: ICredentialTx | null,
-    id: string,
-  ): Promise<StoredCredentialMetadata | undefined> {
+  async findById(id: string): Promise<StoredCredentialMetadata | undefined> {
     const row = this.credentials.get(id);
     if (!row || row.deletedAt !== null) return undefined;
     return { ...row };
   }
 
   async findActiveByName(
-    _tx: ICredentialTx | null,
     ownerType: OwnerType,
     ownerId: string | null,
     name: string,
@@ -94,21 +178,16 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
       .map((row) => ({ ...row }));
   }
 
-  async insertMetadata(
-    _tx: ICredentialTx,
+  async create(
     entry: InsertCredentialMetadataInput,
   ): Promise<StoredCredentialMetadata> {
     const dup = await this.findActiveByName(
-      null,
       entry.ownerType,
       entry.ownerId,
       entry.name,
     );
     if (dup) {
-      throw new AppError(
-        'conflict',
-        `Credential "${entry.name}" already exists in this scope`,
-      );
+      throw new CredentialAlreadyExistsError(entry.name);
     }
     const stored: InternalMetadata = {
       id: entry.id,
@@ -132,14 +211,12 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
   }
 
   async syncConfigured(
-    tx: ICredentialTx,
     entries: readonly ConfiguredCredentialEntry[],
     now: Date,
   ): Promise<SyncConfiguredResult> {
     const names = new Set(entries.map((e) => e.name));
     for (const entry of entries) {
       const existing = await this.findActiveByName(
-        tx,
         'platform',
         null,
         entry.name,
@@ -156,7 +233,7 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
           rotatedAt: now.toISOString(),
         });
       } else {
-        await this.insertMetadata(tx, {
+        await this.create({
           id: generateUuidV7(now.getTime()),
           name: entry.name,
           ownerType: 'platform',
@@ -194,14 +271,13 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
   }
 
   async updateRotation(
-    _tx: ICredentialTx | null,
     id: string,
     version: number | null,
     rotatedAt: Date,
   ): Promise<StoredCredentialMetadata> {
     const row = this.credentials.get(id);
     if (!row || row.deletedAt !== null) {
-      throw new AppError('not_found', 'Credential was not found');
+      throw new CredentialNotFoundError();
     }
     const updated: InternalMetadata = {
       ...row,
@@ -212,32 +288,32 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
     return { ...updated };
   }
 
-  async markDeleting(
-    _tx: ICredentialTx,
+  async acquireDeletionReservation(
     id: string,
     ttlSec: number,
-  ): Promise<Date | null> {
+  ): Promise<DeletionReservationResult> {
     const row = this.credentials.get(id);
-    if (!row || row.deletedAt !== null) return null;
+    if (!row || row.deletedAt !== null) {
+      return { status: 'not_found' };
+    }
     const nowMs = this.clockMs();
     if (row.deletingAt !== null) {
       const existingMs = Date.parse(row.deletingAt);
       if (nowMs - existingMs < ttlSec * 1000) {
-        return null;
+        return { status: 'already_deleting' };
       }
     }
     const marker = new Date(nowMs);
     this.credentials.set(id, { ...row, deletingAt: marker.toISOString() });
-    return marker;
+    return { status: 'reserved', marker };
   }
 
-  async clearDeleting(
-    _tx: ICredentialTx,
+  async clearDeletionReservation(
     id: string,
-    expectedDeletingAt: Date,
+    expectedMarker: Date,
   ): Promise<boolean> {
     const row = this.credentials.get(id);
-    if (!row || row.deletingAt !== expectedDeletingAt.toISOString()) {
+    if (!row || row.deletingAt !== expectedMarker.toISOString()) {
       return false;
     }
     this.credentials.set(id, { ...row, deletingAt: null });
@@ -245,16 +321,15 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
   }
 
   async softDelete(
-    _tx: ICredentialTx,
     id: string,
-    expectedDeletingAt: Date,
+    expectedMarker: Date,
     deletedAt: Date,
   ): Promise<boolean> {
     const row = this.credentials.get(id);
     if (
       !row ||
       row.deletedAt !== null ||
-      row.deletingAt !== expectedDeletingAt.toISOString()
+      row.deletingAt !== expectedMarker.toISOString()
     ) {
       return false;
     }
@@ -281,78 +356,48 @@ export default class InMemoryCredentialRepository implements ICredentialReposito
     }
   }
 
-  async lockActiveForShareOrdered(
-    _tx: ICredentialTx,
-    ids: readonly string[],
-  ): Promise<StoredCredentialMetadata[]> {
-    return ids
-      .map((id) => this.credentials.get(id))
-      .filter(
-        (row): row is InternalMetadata =>
-          row !== undefined &&
-          row.deletedAt === null &&
-          row.deletingAt === null,
-      )
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((row) => ({ ...row }));
-  }
-
-  async insertGrant(
-    _tx: ICredentialTx,
-    executionId: string,
-    createdAt: Date,
-    bindings: readonly ExecutionGrantBindingRecord[],
-  ): Promise<void> {
-    this.grants.set(executionId, {
-      executionId,
-      createdAt: createdAt.toISOString(),
-      revokedAt: null,
-      bindings: [...bindings],
+  async ensureActiveForBinding(ids: readonly string[]): Promise<boolean> {
+    const uniqueIds = [...new Set(ids)];
+    return uniqueIds.every((id) => {
+      const row = this.credentials.get(id);
+      return (
+        row !== undefined && row.deletedAt === null && row.deletingAt === null
+      );
     });
   }
+}
 
-  async findGrant(
-    _tx: ICredentialTx | null,
-    executionId: string,
-  ): Promise<ExecutionGrantRecord | undefined> {
-    const grant = this.grants.get(executionId);
-    return grant ? { ...grant, bindings: [...grant.bindings] } : undefined;
-  }
+export class InMemoryCredentialUnitOfWork implements ICredentialUnitOfWork {
+  constructor(
+    private readonly credentials: InMemoryCredentialRepository,
+    private readonly grants: InMemoryExecutionGrantRepository,
+    private readonly purgeOutbox?:
+      InMemoryCredentialPurgeQueue | ICredentialPurgeOutbox,
+  ) {}
 
-  async revokeGrant(
-    _tx: ICredentialTx | null,
-    executionId: string,
-    revokedAt: Date,
-  ): Promise<void> {
-    const grant = this.grants.get(executionId);
-    if (grant && grant.revokedAt === null) {
-      this.grants.set(executionId, {
-        ...grant,
-        revokedAt: revokedAt.toISOString(),
+  async run<T>(work: (tx: ICredentialTransaction) => Promise<T>): Promise<T> {
+    const credSnap = this.credentials.snapshot();
+    const grantSnap = this.grants.snapshot();
+    const purgeSnap =
+      this.purgeOutbox && 'snapshot' in this.purgeOutbox
+        ? this.purgeOutbox.snapshot()
+        : undefined;
+
+    try {
+      return await work({
+        credentials: this.credentials,
+        grants: this.grants,
+        purgeOutbox: this.purgeOutbox ?? {
+          schedulePurge: async () => undefined,
+        },
       });
+    } catch (error: unknown) {
+      this.credentials.restore(credSnap);
+      this.grants.restore(grantSnap);
+      if (purgeSnap && this.purgeOutbox && 'restore' in this.purgeOutbox) {
+        this.purgeOutbox.restore(purgeSnap);
+      }
+      throw error;
     }
-  }
-
-  async countActiveBindings(
-    _tx: ICredentialTx,
-    credentialId: string,
-  ): Promise<number> {
-    let count = 0;
-    for (const grant of this.grants.values()) {
-      if (grant.revokedAt !== null) continue;
-      count += grant.bindings.filter(
-        (b) => b.credentialMetadataId === credentialId,
-      ).length;
-    }
-    return count;
-  }
-
-  async findOrphanedGrantIds(olderThan: Date): Promise<string[]> {
-    const cutoffMs = olderThan.getTime();
-    return [...this.grants.values()]
-      .filter(
-        (g) => g.revokedAt === null && Date.parse(g.createdAt) <= cutoffMs,
-      )
-      .map((g) => g.executionId);
   }
 }

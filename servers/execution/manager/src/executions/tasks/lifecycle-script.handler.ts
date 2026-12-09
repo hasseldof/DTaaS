@@ -3,8 +3,7 @@ import {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   type IComputeProviderAdapterRegistry,
 } from '../../provider-adapters/index.js';
-import type { ExecutionRecord } from '../executions.types.js';
-import type { ClaimedAction } from '../interfaces/execution-repository.interface.js';
+import type { ClaimedAction } from '../interfaces/execution-unit-of-work.interface.js';
 import type {
   ActionHandlerContext,
   ActionHandlerResult,
@@ -19,12 +18,6 @@ export default class LifecycleScriptHandler implements IActionHandler {
     @Inject(COMPUTE_PROVIDER_ADAPTER_REGISTRY)
     private readonly adapterRegistry: IComputeProviderAdapterRegistry,
   ) {}
-
-  timeoutSec(execution: ExecutionRecord, kind: 'save' | 'terminate'): number {
-    return kind === 'terminate'
-      ? execution.dtConfig.infrastructure.timeouts.terminateSec
-      : execution.dtConfig.infrastructure.timeouts.saveSec;
-  }
 
   validate(claim: ClaimedAction): ActionHandlerResult | null {
     const phase = claim.action.kind === 'terminate' ? 'terminate' : 'save';

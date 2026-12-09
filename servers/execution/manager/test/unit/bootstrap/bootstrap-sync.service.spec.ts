@@ -2,20 +2,67 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from '@jest/globals';
+import { Test } from '@nestjs/testing';
 import { AccessPolicy, HttpAuthzMapper } from '../../../src/auth/index.js';
 import BootstrapSyncService from '../../../src/bootstrap/bootstrap-sync.service.js';
-import type { IConfig } from '../../../src/config/config.interface.js';
 import {
-  CredentialsService,
+  CONFIG_SERVICE,
+  type IConfig,
+} from '../../../src/config/config.interface.js';
+import CredentialLookupService from '../../../src/credentials/credential-lookup.service.js';
+import CredentialsService from '../../../src/credentials/credentials.service.js';
+import {
+  CREDENTIAL_CONFIG_SYNC,
   InMemorySecretStore,
 } from '../../../src/credentials/index.js';
-import CredentialBrokerService from '../../../src/credentials/credential-broker.service.js';
-import { ComputeProvidersService } from '../../../src/provider-registry/index.js';
+import {
+  COMPUTE_PROVIDER_CONFIG_SYNC,
+  ComputeProvidersService,
+  type IComputeProviderConfigSync,
+} from '../../../src/provider-registry/index.js';
 import InMemoryComputeProviderRepository from '../../support/in-memory-compute-provider.repository.js';
-import InMemoryCredentialRepository from '../../support/in-memory-credential.repository.js';
+import InMemoryCredentialRepository, {
+  InMemoryCredentialUnitOfWork,
+  InMemoryExecutionGrantRepository,
+} from '../../support/in-memory-credential.repository.js';
 import InMemoryCredentialPurgeQueue from '../../support/in-memory-credential-purge.queue.js';
 
 describe('BootstrapSyncService (2-phase YAML boot sync)', () => {
+  it('is wired through the provider config-sync port, not the provider service class', async () => {
+    const calls: string[] = [];
+    const providerConfigSync: IComputeProviderConfigSync = {
+      disableByDeletedCredentials: async (ids) => {
+        calls.push(`disable:${ids.join(',')}`);
+        return ids.length;
+      },
+      syncConfiguredProviders: async () => {
+        calls.push('sync-providers');
+      },
+    };
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        BootstrapSyncService,
+        {
+          provide: CREDENTIAL_CONFIG_SYNC,
+          useValue: { syncConfiguredCredentials: async () => ['cred-1'] },
+        },
+        { provide: COMPUTE_PROVIDER_CONFIG_SYNC, useValue: providerConfigSync },
+        {
+          provide: CONFIG_SERVICE,
+          useValue: {
+            getCredentials: () => ({ file: 'platform-credentials.yaml' }),
+            getProviderRegistry: () => ({
+              file: 'platform-compute-providers.yaml',
+            }),
+          },
+        },
+      ],
+    }).compile();
+
+    await moduleRef.get(BootstrapSyncService).runSync();
+    expect(calls).toEqual(['disable:cred-1', 'sync-providers']);
+  });
+
   it('syncs credentials before providers, disables providers on removed creds, and fails fast on missing credentialName', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'execms-boot-'));
     try {
@@ -71,6 +118,12 @@ describe('BootstrapSyncService (2-phase YAML boot sync)', () => {
       } as unknown as IConfig;
 
       const credRepo = new InMemoryCredentialRepository();
+      const grantsRepo = new InMemoryExecutionGrantRepository();
+      const credUow = new InMemoryCredentialUnitOfWork(
+        credRepo,
+        grantsRepo,
+        new InMemoryCredentialPurgeQueue(),
+      );
       const provRepo = new InMemoryComputeProviderRepository();
       const store = new InMemorySecretStore();
       const authz = new AccessPolicy();
@@ -78,27 +131,23 @@ describe('BootstrapSyncService (2-phase YAML boot sync)', () => {
 
       const credsService = new CredentialsService(
         credRepo,
+        credUow,
         store,
-        new InMemoryCredentialPurgeQueue(),
         authz,
         mapper,
         config,
         clock,
+        { isCredentialReferenced: async () => false },
       );
-      const broker = new CredentialBrokerService(
-        credRepo,
-        store,
-        authz,
-        mapper,
-        clock,
-      );
+      const credentialLookup = new CredentialLookupService(credRepo);
       const providersService = new ComputeProvidersService(
         provRepo,
-        broker,
+        credentialLookup,
         authz,
         mapper,
         config,
         clock,
+        { hasActiveOrUnsettledExecutions: async () => false },
       );
 
       const boot = new BootstrapSyncService(
@@ -174,6 +223,12 @@ describe('BootstrapSyncService (2-phase YAML boot sync)', () => {
       } as unknown as IConfig;
 
       const credRepo = new InMemoryCredentialRepository();
+      const grantsRepo = new InMemoryExecutionGrantRepository();
+      const credUow = new InMemoryCredentialUnitOfWork(
+        credRepo,
+        grantsRepo,
+        new InMemoryCredentialPurgeQueue(),
+      );
       const provRepo = new InMemoryComputeProviderRepository();
       const store = new InMemorySecretStore();
       const authz = new AccessPolicy();
@@ -181,23 +236,18 @@ describe('BootstrapSyncService (2-phase YAML boot sync)', () => {
 
       const credsService = new CredentialsService(
         credRepo,
+        credUow,
         store,
-        new InMemoryCredentialPurgeQueue(),
         authz,
         mapper,
         config,
         clock,
+        { isCredentialReferenced: async () => false },
       );
-      const broker = new CredentialBrokerService(
-        credRepo,
-        store,
-        authz,
-        mapper,
-        clock,
-      );
+      const credentialLookup = new CredentialLookupService(credRepo);
       const providersService = new ComputeProvidersService(
         provRepo,
-        broker,
+        credentialLookup,
         authz,
         mapper,
         config,

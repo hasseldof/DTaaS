@@ -4,39 +4,71 @@ import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
 import type {
   ExecutionDomainEvent,
   IExecutionEventPublisher,
+  SerializedExecutionEvent,
 } from './interfaces/execution-event-publisher.interface.js';
 import type { IMqttBroker } from './interfaces/mqtt-broker.interface.js';
 import { buildExecutionEventTopic } from './mqtt-topic.codec.js';
 import { MQTT_BROKER } from './mqtt.tokens.js';
 
-function serializeEventPayload(event: ExecutionDomainEvent): string {
+export function serializeExecutionEvent(
+  event: ExecutionDomainEvent,
+): SerializedExecutionEvent {
   const base = {
-    schemaVersion: '1',
+    schemaVersion: '1' as const,
     eventId: event.eventId,
-    eventType: event.eventType,
     executionId: event.executionId,
     dtId: event.dtId,
     status: event.status,
-    occurredAt: event.occurredAt,
+    occurredAt: event.occurredAt.toISOString(),
   };
 
   if (event.eventType === 'execution.status_changed') {
-    return JSON.stringify({
+    return {
       ...base,
+      eventType: event.eventType,
       previousStatus: event.previousStatus,
-      outcome: event.outcome,
-    });
+      outcome: event.outcome
+        ? {
+            reason: event.outcome.reason,
+            detail: event.outcome.detail,
+            exitCode: event.outcome.exitCode,
+            at: event.outcome.at.toISOString(),
+          }
+        : null,
+    };
   }
   if (event.eventType === 'execution.save_updated') {
-    return JSON.stringify({
+    return {
       ...base,
-      save: event.save,
-    });
+      eventType: event.eventType,
+      save: {
+        actionId: event.save.actionId,
+        status: event.save.status,
+        exitCode: event.save.exitCode,
+        failureReason: event.save.failureReason,
+        startedAt: event.save.startedAt
+          ? event.save.startedAt.toISOString()
+          : null,
+        finishedAt: event.save.finishedAt
+          ? event.save.finishedAt.toISOString()
+          : null,
+      },
+    };
   }
-  return JSON.stringify({
+  return {
     ...base,
-    reachability: event.reachability,
-  });
+    eventType: event.eventType,
+    reachability: {
+      isReachable: event.reachability.isReachable,
+      lastObservedAt: event.reachability.lastObservedAt
+        ? event.reachability.lastObservedAt.toISOString()
+        : null,
+      unreachableSince: event.reachability.unreachableSince
+        ? event.reachability.unreachableSince.toISOString()
+        : null,
+      lastAttemptAt: event.reachability.lastAttemptAt.toISOString(),
+    },
+  };
 }
 
 @Injectable()
@@ -53,12 +85,8 @@ export default class MqttEventPublisher implements IExecutionEventPublisher {
     const settings = this.config.getMqtt();
     if (!settings.enabled) return;
 
-    const occurredMs = Date.parse(event.occurredAt);
     const maxAgeMs = settings.eventMaxAgeSec * 1000;
-    if (
-      !Number.isNaN(occurredMs) &&
-      this.clock.now().getTime() - occurredMs > maxAgeMs
-    ) {
+    if (this.clock.now().getTime() - event.occurredAt.getTime() > maxAgeMs) {
       this.logger.warn(
         `Dropping stale MQTT event ${event.eventId} (${event.eventType}) for execution ${event.executionId}`,
       );
@@ -79,7 +107,7 @@ export default class MqttEventPublisher implements IExecutionEventPublisher {
 
     await this.broker.publish({
       topic,
-      payload: serializeEventPayload(event),
+      payload: JSON.stringify(serializeExecutionEvent(event)),
       qos: 1,
       retain: false,
     });

@@ -36,7 +36,11 @@ export interface IDockerExec {
 export interface IDockerContainer {
   readonly id: string;
   inspect(): Promise<IDockerContainerInspect>;
-  putArchive(archive: NodeJS.ReadableStream, path: string): Promise<void>;
+  putArchive(
+    archive: NodeJS.ReadableStream,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
   start(): Promise<void>;
   exec(options: {
     readonly Cmd: string[];
@@ -156,8 +160,11 @@ function wrapContainer(container: Dockerode.Container): IDockerContainer {
   return {
     id: container.id,
     inspect: () => container.inspect(),
-    putArchive: async (archive, targetPath) => {
-      await container.putArchive(archive, { path: targetPath });
+    putArchive: async (archive, targetPath, signal) => {
+      await container.putArchive(archive, {
+        path: targetPath,
+        abortSignal: signal,
+      });
     },
     start: async () => {
       await container.start();
@@ -241,6 +248,10 @@ function wrapDockerode(docker: Dockerode): IDockerClient {
             abortErr.name = 'AbortError';
             reject(abortErr);
           };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
           signal?.addEventListener('abort', onAbort, { once: true });
           docker.modem.followProgress(stream, (progressErr, output) => {
             signal?.removeEventListener('abort', onAbort);

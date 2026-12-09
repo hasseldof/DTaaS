@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import { AppError } from '../../common/errors/app.error.js';
+import { hasUrlCredentials } from '../../common/utils/url-credentials.js';
 import type {
   ProviderConfig,
   ProviderKind,
 } from '../provider-registry.types.js';
 
 const NON_ROOT_UID_GID_REGEX = /^[1-9][0-9]*:[1-9][0-9]*$/;
+const URL_CREDENTIALS_MESSAGE = 'url must not contain embedded credentials';
 
 export const capabilitiesSchema = z
   .object({
@@ -26,14 +28,21 @@ export const capabilitiesSchema = z
 
 export const dockerConfigSchema = z
   .object({
-    url: z.string().trim().min(1),
+    url: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((url) => !hasUrlCredentials(url), URL_CREDENTIALS_MESSAGE),
     defaultUser: z.string().trim().min(1).optional(),
   })
   .strict();
 
 export const gitlabConfigSchema = z
   .object({
-    url: z.string().url(),
+    url: z
+      .string()
+      .url()
+      .refine((url) => !hasUrlCredentials(url), URL_CREDENTIALS_MESSAGE),
     project: z.string().trim().min(1),
     branch: z.string().trim().min(1).optional(),
     runnerTag: z.string().trim().min(1).optional(),

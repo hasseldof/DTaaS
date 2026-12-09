@@ -1,10 +1,13 @@
 export type {
   ExecutionDomainEvent,
-  ExecutionEventStatus,
-  ExecutionOutcomePayload,
+  ExecutionOutcomeEventPayload,
   IExecutionEventPublisher,
-  ReachabilitySnapshotPayload,
-  SaveActionSummaryPayload,
+  ReachabilitySnapshotEventPayload,
+  SaveActionSummaryEventPayload,
+  SerializedExecutionEvent,
+  SerializedExecutionOutcome,
+  SerializedReachabilitySnapshot,
+  SerializedSaveActionSummary,
 } from './interfaces/execution-event-publisher.interface.js';
 export type {
   IMqttBroker,
@@ -12,7 +15,10 @@ export type {
   OutboundMqttMessage,
 } from './interfaces/mqtt-broker.interface.js';
 export { default as MqttBrokerAdapter } from './mqtt-broker.adapter.js';
-export { default as MqttEventPublisher } from './mqtt-event.publisher.js';
+export {
+  default as MqttEventPublisher,
+  serializeExecutionEvent,
+} from './mqtt-event.publisher.js';
 export { default as MqttLifecycleService } from './mqtt-lifecycle.service.js';
 export { default as MqttModule } from './mqtt.module.js';
 export {

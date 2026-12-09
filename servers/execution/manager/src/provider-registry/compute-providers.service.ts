@@ -1,4 +1,4 @@
-import { Inject, Injectable, Optional } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import {
   AUTHORIZATION_POLICY,
   type CallerIdentity,
@@ -10,9 +10,8 @@ import { CLOCK_TOKEN, type IClock } from '../common/utils/clock.js';
 import { generateUuidV7 } from '../common/utils/uuidv7.js';
 import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
 import {
-  CREDENTIAL_BROKER,
-  type ICredentialBroker,
-  type IComputeProviderCredentialCheck,
+  CREDENTIAL_LOOKUP,
+  type ICredentialLookup,
 } from '../credentials/index.js';
 import {
   type CreateComputeProviderDto,
@@ -28,6 +27,7 @@ import type {
   ProviderListScope,
   SyncComputeProviderInput,
 } from './interfaces/compute-provider-repository.interface.js';
+import type { IComputeProviderConfigSync } from './interfaces/compute-provider-config-sync.interface.js';
 import type { IExecutionProviderReferenceCheck } from './interfaces/execution-provider-reference-check.interface.js';
 import { evaluatePlacement } from './placement.evaluator.js';
 import { loadPlatformProvidersFile } from './platform-providers.loader.js';
@@ -42,21 +42,20 @@ import type {
 
 @Injectable()
 export default class ComputeProvidersService
-  implements IComputeProviderRegistry, IComputeProviderCredentialCheck
+  implements IComputeProviderRegistry, IComputeProviderConfigSync
 {
   constructor(
     @Inject(COMPUTE_PROVIDER_REPOSITORY)
     private readonly repo: IComputeProviderRepository,
-    @Inject(CREDENTIAL_BROKER)
-    private readonly credentialBroker: ICredentialBroker,
+    @Inject(CREDENTIAL_LOOKUP)
+    private readonly credentialLookup: ICredentialLookup,
     @Inject(AUTHORIZATION_POLICY)
     private readonly authz: IAuthorizationPolicy,
     private readonly authzMapper: HttpAuthzMapper,
     @Inject(CONFIG_SERVICE) private readonly config: IConfig,
     @Inject(CLOCK_TOKEN) private readonly clock: IClock,
-    @Optional()
     @Inject(EXECUTION_PROVIDER_REFERENCE_CHECK)
-    private readonly executionCheck?: IExecutionProviderReferenceCheck,
+    private readonly executionCheck: IExecutionProviderReferenceCheck,
   ) {}
 
   async syncConfiguredProviders(): Promise<void> {
@@ -69,11 +68,11 @@ export default class ComputeProvidersService
       let credentialMetadataId: string | null = null;
       if (entry.credentialName) {
         credentialMetadataId =
-          await this.credentialBroker.resolveConfiguredCredentialId(
+          await this.credentialLookup.resolveConfiguredCredentialId(
             { ownerType: 'platform', ownerId: null },
             entry.credentialName,
           );
-        await this.credentialBroker.validateComputeProviderCredential(
+        await this.credentialLookup.validateComputeProviderCredential(
           { ownerType: 'platform', ownerId: null },
           credentialMetadataId,
         );
@@ -96,12 +95,10 @@ export default class ComputeProvidersService
     const existingConfigured = await this.repo.listConfigured();
     const activeNames = new Set(resolved.map((e) => e.name));
     const protectedIds: string[] = [];
-    if (this.executionCheck) {
-      for (const item of existingConfigured) {
-        if (activeNames.has(item.name)) continue;
-        if (await this.executionCheck.hasActiveOrUnsettledExecutions(item.id)) {
-          protectedIds.push(item.id);
-        }
+    for (const item of existingConfigured) {
+      if (activeNames.has(item.name)) continue;
+      if (await this.executionCheck.hasActiveOrUnsettledExecutions(item.id)) {
+        protectedIds.push(item.id);
       }
     }
 
@@ -136,10 +133,6 @@ export default class ComputeProvidersService
     );
   }
 
-  async isCredentialReferenced(credentialMetadataId: string): Promise<boolean> {
-    return this.repo.existsByCredentialId(credentialMetadataId);
-  }
-
   async create(
     caller: CallerIdentity,
     dto: CreateComputeProviderDto,
@@ -156,7 +149,7 @@ export default class ComputeProvidersService
     );
     const credentialMetadataId = dto.credentialMetadataId ?? null;
     if (credentialMetadataId) {
-      await this.credentialBroker.validateComputeProviderCredential(
+      await this.credentialLookup.validateComputeProviderCredential(
         { ownerType: 'user', ownerId: caller.sub },
         credentialMetadataId,
       );
@@ -188,7 +181,7 @@ export default class ComputeProvidersService
 
     if (credentialMetadataId) {
       try {
-        await this.credentialBroker.validateComputeProviderCredential(
+        await this.credentialLookup.validateComputeProviderCredential(
           { ownerType: 'user', ownerId: caller.sub },
           credentialMetadataId,
         );
@@ -265,7 +258,7 @@ export default class ComputeProvidersService
       dto.credentialMetadataId !== existing.credentialMetadataId;
 
     if (credChanged && dto.credentialMetadataId) {
-      await this.credentialBroker.validateComputeProviderCredential(
+      await this.credentialLookup.validateComputeProviderCredential(
         { ownerType: 'user', ownerId: caller.sub },
         dto.credentialMetadataId,
       );
@@ -288,7 +281,7 @@ export default class ComputeProvidersService
 
     if (credChanged && dto.credentialMetadataId) {
       try {
-        await this.credentialBroker.validateComputeProviderCredential(
+        await this.credentialLookup.validateComputeProviderCredential(
           { ownerType: 'user', ownerId: caller.sub },
           dto.credentialMetadataId,
         );
@@ -335,9 +328,13 @@ export default class ComputeProvidersService
       );
     }
 
-    const inUse = this.executionCheck
-      ? await this.executionCheck.hasActiveOrUnsettledExecutions(id)
-      : false;
+    let inUse: boolean;
+    try {
+      inUse = await this.executionCheck.hasActiveOrUnsettledExecutions(id);
+    } catch (error: unknown) {
+      await this.repo.clearDeleting(id, expectedDeletingAt).catch(() => {});
+      throw error;
+    }
 
     if (inUse) {
       await this.repo.clearDeleting(id, expectedDeletingAt);

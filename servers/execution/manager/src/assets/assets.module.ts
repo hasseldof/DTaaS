@@ -22,6 +22,6 @@ import InlineAssetSource from './sources/inline-asset.source.js';
       useExisting: AssetStagerService,
     },
   ],
-  exports: [ASSETS_STAGER, AssetStagerService],
+  exports: [ASSETS_STAGER],
 })
 export default class AssetsModule {}

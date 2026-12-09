@@ -71,6 +71,19 @@ export function isValidEndpointUri(raw: string): boolean {
   }
 }
 
+export const EMBEDDED_CREDENTIALS_MESSAGE =
+  'URI must not contain embedded credentials; reference a credential with credentialRef';
+
+// Unparsable input passes here: the URI's own validity check reports it.
+export function hasNoEmbeddedCredentials(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.username === '' && parsed.password === '';
+  } catch {
+    return true;
+  }
+}
+
 export const posixTargetPathSchema = nonEmptyStringSchema.refine(
   isValidPosixTargetPath,
   'Must be a clean absolute POSIX path with at least one segment (not bare "/", no ".", "..", or "\\")',
@@ -84,10 +97,12 @@ export const relativePosixPathSchema = nonEmptyStringSchema.refine(
 export const gitSourceSchema = z
   .object({
     type: z.literal('git'),
-    uri: nonEmptyStringSchema.refine(
-      (uri) => isValidUriWithProtocols(uri, ['https:']),
-      'Git source uri must be a valid https:// URL',
-    ),
+    uri: nonEmptyStringSchema
+      .refine(
+        (uri) => isValidUriWithProtocols(uri, ['https:']),
+        'Git source uri must be a valid https:// URL',
+      )
+      .refine(hasNoEmbeddedCredentials, EMBEDDED_CREDENTIALS_MESSAGE),
     branch: nonEmptyStringSchema.optional(),
     tag: nonEmptyStringSchema.optional(),
     commit: z
@@ -140,10 +155,12 @@ export const inlineSourceSchema = z
 export const s3SourceSchema = z
   .object({
     type: z.literal('s3'),
-    uri: nonEmptyStringSchema.refine(
-      (uri) => isValidUriWithProtocols(uri, ['s3:']),
-      'S3 source uri must be a valid s3:// URL',
-    ),
+    uri: nonEmptyStringSchema
+      .refine(
+        (uri) => isValidUriWithProtocols(uri, ['s3:']),
+        'S3 source uri must be a valid s3:// URL',
+      )
+      .refine(hasNoEmbeddedCredentials, EMBEDDED_CREDENTIALS_MESSAGE),
     credentialRef: credentialRefSchema.optional(),
   })
   .strict();
@@ -151,10 +168,12 @@ export const s3SourceSchema = z
 export const httpSourceSchema = z
   .object({
     type: z.literal('http'),
-    uri: nonEmptyStringSchema.refine(
-      (uri) => isValidUriWithProtocols(uri, ['http:', 'https:']),
-      'HTTP source uri must be a valid http:// or https:// URL',
-    ),
+    uri: nonEmptyStringSchema
+      .refine(
+        (uri) => isValidUriWithProtocols(uri, ['http:', 'https:']),
+        'HTTP source uri must be a valid http:// or https:// URL',
+      )
+      .refine(hasNoEmbeddedCredentials, EMBEDDED_CREDENTIALS_MESSAGE),
     credentialRef: credentialRefSchema.optional(),
   })
   .strict();

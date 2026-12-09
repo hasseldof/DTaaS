@@ -52,10 +52,6 @@ export default class ProvisionHandler implements IActionHandler {
     private readonly adapterRegistry: IComputeProviderAdapterRegistry,
   ) {}
 
-  timeoutSec(execution: ExecutionRecord): number {
-    return execution.dtConfig.infrastructure.timeouts.stagingSec;
-  }
-
   bindingKeys(execution: ExecutionRecord): readonly string[] {
     return collectProvisionBindingKeys(execution.dtConfig);
   }

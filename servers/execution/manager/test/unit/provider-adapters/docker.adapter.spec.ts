@@ -1,6 +1,10 @@
 import { Readable } from 'node:stream';
 import { describe, expect, it } from '@jest/globals';
-import type { IAssetStager } from '../../../src/assets/index.js';
+import {
+  AssetSourceUnavailableError,
+  type IAssetStager,
+} from '../../../src/assets/index.js';
+import { AppError } from '../../../src/common/errors/app.error.js';
 import type { NormalizedDtConfig } from '../../../src/dt-configuration/index.js';
 import {
   DockerComputeProviderAdapter,
@@ -66,6 +70,37 @@ function makeDtConfig(withConn = true): NormalizedDtConfig {
       : [],
     physicalTwins: [],
     rawDocuments: [],
+  };
+}
+
+function makeStagingClient(
+  container: Partial<IDockerContainer>,
+): IDockerClient {
+  const notFound = Object.assign(new Error('not found'), { statusCode: 404 });
+  return {
+    ping: async () => {},
+    imageExists: async () => true,
+    getContainer: () => ({
+      inspect: async () => {
+        throw notFound;
+      },
+    }),
+    getNetwork: () => ({ inspect: async () => ({}) }),
+    createContainer: async () => ({ id: 'cid-1', ...container }),
+  } as unknown as IDockerClient;
+}
+
+function makeStartCtx() {
+  return {
+    executionId: 'e1',
+    config: makeDtConfig(false),
+    snapshot: makeSnapshot(),
+    secrets: {},
+    resources: [],
+    priorAttemptedMutation: false,
+    firstAttemptAt: new Date('2026-12-03T12:00:00Z'),
+    markAttemptedMutation: async () => {},
+    recordResource: async () => {},
   };
 }
 
@@ -204,6 +239,60 @@ describe('DockerComputeProviderAdapter', () => {
       'exec:/bin/sh',
       expect.stringMatching(/^tmpfsBytes:[1-9]/),
     ]);
+  });
+
+  it('returns unreachable when asset staging fails transiently and start_failed when it fails permanently', async () => {
+    let stagingError: Error = new AssetSourceUnavailableError(
+      'Failed to clone git asset "https://gitlab.example.org/dt.git": Could not resolve host: gitlab.example.org',
+    );
+    const adapter = new DockerComputeProviderAdapter(
+      { createClient: () => makeStagingClient({}) },
+      {
+        stageAll: async () => {
+          throw stagingError;
+        },
+      },
+    );
+
+    await expect(adapter.start(makeStartCtx())).resolves.toMatchObject({
+      outcome: 'unreachable',
+    });
+
+    stagingError = new AppError(
+      'bad_request',
+      'Failed to clone git asset "https://gitlab.example.org/dt.git": Repository not found',
+    );
+    await expect(adapter.start(makeStartCtx())).resolves.toMatchObject({
+      outcome: 'failed',
+      reason: 'start_failed',
+    });
+  });
+
+  it('passes the start abort signal to the archive upload while staging assets', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const adapter = new DockerComputeProviderAdapter(
+      {
+        createClient: () =>
+          makeStagingClient({
+            putArchive: async (_archive, _path, signal) => {
+              signals.push(signal);
+            },
+            start: async () => {},
+          }),
+      },
+      {
+        stageAll: async (_artifacts, _creds, deliver) => {
+          await deliver(Readable.from([Buffer.from('tar')]));
+        },
+      },
+    );
+    const controller = new AbortController();
+
+    await expect(
+      adapter.start({ ...makeStartCtx(), signal: controller.signal }),
+    ).resolves.toEqual({ outcome: 'started', phase: 'running' });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toBe(controller.signal);
   });
 
   it('recovers running container blocked at .ready gate, records script handle before exec.start, observes OOM, stops non-destructively, and releases plural resources', async () => {

@@ -1,19 +1,21 @@
-export type ExecutionEventStatus =
-  | 'starting'
-  | 'running'
-  | 'terminating'
-  | 'completed'
-  | 'failed'
-  | 'terminated';
+import type { ExecutionDomainEvent } from '../../executions/domain/execution-events.js';
+import type { ExecutionStatus } from '../../executions/domain/execution-lifecycle.js';
 
-export interface ExecutionOutcomePayload {
+export type {
+  ExecutionDomainEvent,
+  ExecutionOutcomeEventPayload,
+  ReachabilitySnapshotEventPayload,
+  SaveActionSummaryEventPayload,
+} from '../../executions/domain/execution-events.js';
+
+export interface SerializedExecutionOutcome {
   readonly reason: string;
   readonly detail: string | null;
   readonly exitCode: number | null;
   readonly at: string;
 }
 
-export interface SaveActionSummaryPayload {
+export interface SerializedSaveActionSummary {
   readonly actionId: string;
   readonly status: string;
   readonly exitCode: number | null;
@@ -22,35 +24,35 @@ export interface SaveActionSummaryPayload {
   readonly finishedAt: string | null;
 }
 
-export interface ReachabilitySnapshotPayload {
+export interface SerializedReachabilitySnapshot {
   readonly isReachable: boolean;
   readonly lastObservedAt: string | null;
   readonly unreachableSince: string | null;
   readonly lastAttemptAt: string;
 }
 
-interface ExecutionEventBase {
+interface SerializedExecutionEventBase {
+  readonly schemaVersion: '1';
   readonly eventId: string;
   readonly executionId: string;
-  readonly ownerId: string;
   readonly dtId: string;
-  readonly status: ExecutionEventStatus;
+  readonly status: ExecutionStatus;
   readonly occurredAt: string;
 }
 
-export type ExecutionDomainEvent =
-  | (ExecutionEventBase & {
+export type SerializedExecutionEvent =
+  | (SerializedExecutionEventBase & {
       readonly eventType: 'execution.status_changed';
-      readonly previousStatus: ExecutionEventStatus | null;
-      readonly outcome: ExecutionOutcomePayload | null;
+      readonly previousStatus: ExecutionStatus | null;
+      readonly outcome: SerializedExecutionOutcome | null;
     })
-  | (ExecutionEventBase & {
+  | (SerializedExecutionEventBase & {
       readonly eventType: 'execution.save_updated';
-      readonly save: SaveActionSummaryPayload;
+      readonly save: SerializedSaveActionSummary;
     })
-  | (ExecutionEventBase & {
+  | (SerializedExecutionEventBase & {
       readonly eventType: 'execution.reachability_changed';
-      readonly reachability: ReachabilitySnapshotPayload;
+      readonly reachability: SerializedReachabilitySnapshot;
     });
 
 export interface IExecutionEventPublisher {

@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ASSETS_STAGER, type IAssetStager } from '../../assets/index.js';
 import { describeError } from '../../common/errors/app.error.js';
+import { TransientInfrastructureError } from '../../common/errors/domain.error.js';
 import { getStagedAssets } from '../../dt-configuration/index.js';
 import type { DockerProviderConfig } from '../../provider-registry/index.js';
 import type { IComputeProviderAdapter } from '../interfaces/compute-provider-adapter.interface.js';
@@ -61,14 +62,6 @@ const UNREACHABLE_ERROR_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_SOCKET',
 ]);
-
-function isAbortError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  return (
-    error instanceof Error &&
-    (error.name === 'AbortError' || error.name === 'TimeoutError')
-  );
-}
 
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null) {
@@ -144,7 +137,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
         ctx.signal,
       );
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (isDockerAuthError(error)) {
         return {
           outcome: 'failed',
@@ -171,7 +164,6 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
 
       if (existing) {
         const recovered = await this.handleExistingContainer(
-          client,
           existing.container,
           existing.status,
           existing.running,
@@ -210,7 +202,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
         await this.assetStager.stageAll(
           stagedAssets,
           ctx.secrets,
-          (archive) => container.putArchive(archive, '/'),
+          (archive) => container.putArchive(archive, '/', ctx.signal),
           {
             uid,
             gid,
@@ -228,7 +220,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
 
       return { outcome: 'started', phase: 'running' };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (isDockerAuthError(error)) {
         return {
           outcome: 'failed',
@@ -236,7 +228,10 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
           detail: describeError(error),
         };
       }
-      if (isDockerUnreachableError(error)) {
+      if (
+        error instanceof TransientInfrastructureError ||
+        isDockerUnreachableError(error)
+      ) {
         return { outcome: 'unreachable', detail: describeError(error) };
       }
       return {
@@ -348,21 +343,13 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
         activeLifecycleScriptHandles: activeHandles,
       };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (isDockerAuthError(error)) {
         return {
           isReachable: false,
           failureReason: 'compute_provider_credential_unavailable',
           platformDetail: describeError(error),
           permanent: true,
-        };
-      }
-      if (isDockerUnreachableError(error)) {
-        return {
-          isReachable: false,
-          failureReason: 'unreachable',
-          platformDetail: describeError(error),
-          permanent: false,
         };
       }
       return {
@@ -409,7 +396,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
         output,
       };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (isDockerAuthError(error)) {
         return {
           outcome: 'failed',
@@ -448,7 +435,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
         .stop({ t: ctx.stopTimeoutSec });
       return { outcome: 'stopped' };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       const status = getDockerStatusCode(error);
       if (status === 304 || status === 404) {
         return { outcome: 'stopped' };
@@ -514,7 +501,7 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
 
       return { outcome: 'released', releasedHandles };
     } catch (error: unknown) {
-      if (isAbortError(error, ctx.signal)) throw error;
+      if (ctx.signal?.aborted) throw error;
       if (isDockerAuthError(error)) {
         return {
           outcome: 'failed',
@@ -569,7 +556,6 @@ export default class DockerComputeProviderAdapter implements IComputeProviderAda
   }
 
   private async handleExistingContainer(
-    _client: IDockerClient,
     container: IDockerContainer,
     status: string,
     running: boolean,

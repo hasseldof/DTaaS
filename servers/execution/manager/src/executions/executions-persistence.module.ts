@@ -3,13 +3,14 @@ import { EXECUTION_EXISTENCE_CHECK } from '../credentials/credentials.tokens.js'
 import { EXECUTION_PROVIDER_REFERENCE_CHECK } from '../provider-registry/provider-registry.tokens.js';
 import ExecutionReferenceChecks from './execution-reference-checks.service.js';
 import {
-  EXECUTION_FACT_RECORDER,
   EXECUTION_JOB_QUEUE,
-  EXECUTION_REPOSITORY,
+  EXECUTION_READ_REPOSITORY,
+  EXECUTION_UNIT_OF_WORK,
 } from './executions.tokens.js';
 import PgBossJobQueue from './queue/pg-boss-job.queue.js';
-import PgExecutionFactRecorder from './repositories/pg-execution-fact.recorder.js';
-import PgExecutionRepository from './repositories/pg-execution.repository.js';
+import { PG_EXECUTION_OUTBOX_FACTORY } from './repositories/pg-execution-outbox.interface.js';
+import PgExecutionReadRepository from './repositories/pg-execution-read.repository.js';
+import PgExecutionUnitOfWork from './repositories/pg-execution.uow.js';
 
 @Module({
   providers: [
@@ -18,15 +19,19 @@ import PgExecutionRepository from './repositories/pg-execution.repository.js';
       provide: EXECUTION_JOB_QUEUE,
       useExisting: PgBossJobQueue,
     },
-    PgExecutionRepository,
     {
-      provide: EXECUTION_REPOSITORY,
-      useExisting: PgExecutionRepository,
+      provide: PG_EXECUTION_OUTBOX_FACTORY,
+      useExisting: PgBossJobQueue,
     },
-    PgExecutionFactRecorder,
+    PgExecutionReadRepository,
     {
-      provide: EXECUTION_FACT_RECORDER,
-      useExisting: PgExecutionFactRecorder,
+      provide: EXECUTION_READ_REPOSITORY,
+      useExisting: PgExecutionReadRepository,
+    },
+    PgExecutionUnitOfWork,
+    {
+      provide: EXECUTION_UNIT_OF_WORK,
+      useExisting: PgExecutionUnitOfWork,
     },
     ExecutionReferenceChecks,
     {
@@ -39,13 +44,9 @@ import PgExecutionRepository from './repositories/pg-execution.repository.js';
     },
   ],
   exports: [
-    PgBossJobQueue,
     EXECUTION_JOB_QUEUE,
-    PgExecutionRepository,
-    EXECUTION_REPOSITORY,
-    PgExecutionFactRecorder,
-    EXECUTION_FACT_RECORDER,
-    ExecutionReferenceChecks,
+    EXECUTION_READ_REPOSITORY,
+    EXECUTION_UNIT_OF_WORK,
     EXECUTION_PROVIDER_REFERENCE_CHECK,
     EXECUTION_EXISTENCE_CHECK,
   ],

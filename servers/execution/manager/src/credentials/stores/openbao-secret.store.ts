@@ -4,6 +4,7 @@ import type { OpenBaoSettings } from '../../config/config.types.js';
 import {
   SecretPayloadInvalidError,
   SecretStoreUnavailableError,
+  SecretWriteConflictError,
 } from '../credentials.errors.js';
 import type {
   ManagedWriteResult,
@@ -32,6 +33,12 @@ interface KvWriteResponse {
   };
 }
 
+interface KvMetadataResponse {
+  data?: {
+    current_version?: number;
+  };
+}
+
 interface AppRoleLoginResponse {
   auth?: {
     client_token?: string;
@@ -41,6 +48,24 @@ interface AppRoleLoginResponse {
 
 function normalizePathSegment(raw: string): string {
   return raw.replace(/^\/+|\/+$/g, '');
+}
+
+const CAS_MISMATCH_TEXT = 'check-and-set parameter did not match';
+
+async function isCasMismatch(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  const text = await response.text().catch(() => '');
+  return text.includes(CAS_MISMATCH_TEXT);
+}
+
+async function readJsonBody<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new SecretStoreUnavailableError(
+      'OpenBao response body could not be read',
+    );
+  }
 }
 
 @Injectable()
@@ -68,7 +93,7 @@ export default class OpenBaoSecretStore implements ISecretStore {
     if (response.status === 404) {
       throw new SecretPayloadInvalidError('Secret was not found in store');
     }
-    if (response.status >= 500) {
+    if (response.status === 429 || response.status >= 500) {
       throw new SecretStoreUnavailableError(
         `OpenBao returned status ${response.status}`,
       );
@@ -79,7 +104,7 @@ export default class OpenBaoSecretStore implements ISecretStore {
       );
     }
 
-    const body = (await response.json()) as KvReadResponse;
+    const body = await readJsonBody<KvReadResponse>(response);
     const meta = body.data?.metadata;
     if (meta?.destroyed || (meta?.deletion_time && meta.deletion_time !== '')) {
       throw new SecretPayloadInvalidError(
@@ -106,7 +131,13 @@ export default class OpenBaoSecretStore implements ISecretStore {
     secretRef: string,
     payload: SecretPayload,
   ): Promise<RotateResult> {
-    return this.writeKv(normalizePathSegment(secretRef), payload);
+    const ref = normalizePathSegment(secretRef);
+    const currentVersion = await this.readCurrentVersion(ref);
+    // A purged secret has no version, and cas=0 would let the write recreate it.
+    if (!currentVersion) {
+      throw new SecretWriteConflictError('Credential secret no longer exists');
+    }
+    return this.writeKv(ref, payload, currentVersion);
   }
 
   async deleteManaged(secretRef: string): Promise<void> {
@@ -135,29 +166,57 @@ export default class OpenBaoSecretStore implements ISecretStore {
     }
   }
 
+  private async readCurrentVersion(ref: string): Promise<number | undefined> {
+    const response = await this.authedRequest(
+      `${this.baseUrl}/v1/${this.mountPath}/metadata/${ref}`,
+      { method: 'GET' },
+    );
+    if (response.status === 404) return undefined;
+    if (response.status === 429 || response.status >= 500) {
+      throw new SecretStoreUnavailableError(
+        `OpenBao metadata read returned status ${response.status}`,
+      );
+    }
+    if (!response.ok) {
+      throw new SecretPayloadInvalidError(
+        `OpenBao rejected metadata read with status ${response.status}`,
+      );
+    }
+    const body = await readJsonBody<KvMetadataResponse>(response);
+    return body.data?.current_version;
+  }
+
+  // With cas, the write fails if a purge or another rotation changed the secret after the version read.
   private async writeKv(
     secretRef: string,
     payload: SecretPayload,
+    cas?: number,
   ): Promise<RotateResult> {
     const response = await this.authedRequest(
       `${this.baseUrl}/v1/${this.mountPath}/data/${secretRef}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: payload }),
+        body: JSON.stringify({
+          data: payload,
+          ...(cas !== undefined ? { options: { cas } } : {}),
+        }),
       },
     );
-    if (response.status >= 500) {
+    if (response.status === 429 || response.status >= 500) {
       throw new SecretStoreUnavailableError(
         `OpenBao write returned status ${response.status}`,
       );
+    }
+    if (await isCasMismatch(response)) {
+      throw new SecretWriteConflictError();
     }
     if (!response.ok) {
       throw new SecretPayloadInvalidError(
         `OpenBao write rejected with status ${response.status}`,
       );
     }
-    const body = (await response.json()) as KvWriteResponse;
+    const body = await readJsonBody<KvWriteResponse>(response);
     return { version: body.data?.version };
   }
 
@@ -246,7 +305,7 @@ export default class OpenBaoSecretStore implements ISecretStore {
       );
     }
 
-    const body = (await response.json()) as AppRoleLoginResponse;
+    const body = await readJsonBody<AppRoleLoginResponse>(response);
     const token = body.auth?.client_token;
     if (!token) {
       throw new SecretStoreUnavailableError(

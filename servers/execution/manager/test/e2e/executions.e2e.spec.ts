@@ -9,7 +9,9 @@ import { CONFIG_SERVICE } from '../../src/config/config.interface.js';
 import ConfigService from '../../src/config/config.service.js';
 import {
   CREDENTIAL_PURGE_QUEUE,
-  CREDENTIAL_REPOSITORY,
+  CREDENTIAL_READ_REPOSITORY,
+  CREDENTIAL_UNIT_OF_WORK,
+  EXECUTION_GRANT_READ_REPOSITORY,
   InMemorySecretStore,
   SECRET_STORE,
 } from '../../src/credentials/index.js';
@@ -18,21 +20,28 @@ import {
   type IDatabaseHealthChecker,
 } from '../../src/database/database.tokens.js';
 import {
-  EXECUTION_FACT_RECORDER,
   EXECUTION_JOB_QUEUE,
-  EXECUTION_REPOSITORY,
+  EXECUTION_READ_REPOSITORY,
+  EXECUTION_UNIT_OF_WORK,
 } from '../../src/executions/index.js';
 import { configureExecutionManagerApp } from '../../src/main.js';
 import {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   type IComputeProviderAdapter,
   type IComputeProviderAdapterRegistry,
+  type IProviderCapabilitiesLookup,
+  PROVIDER_CAPABILITIES_LOOKUP,
 } from '../../src/provider-adapters/index.js';
 import { COMPUTE_PROVIDER_REPOSITORY } from '../../src/provider-registry/index.js';
 import InMemoryComputeProviderRepository from '../support/in-memory-compute-provider.repository.js';
 import InMemoryCredentialPurgeQueue from '../support/in-memory-credential-purge.queue.js';
-import InMemoryCredentialRepository from '../support/in-memory-credential.repository.js';
-import InMemoryExecutionRepository from '../support/in-memory-execution.repository.js';
+import InMemoryCredentialRepository, {
+  InMemoryCredentialUnitOfWork,
+  InMemoryExecutionGrantRepository,
+} from '../support/in-memory-credential.repository.js';
+import InMemoryExecutionRepository, {
+  InMemoryExecutionUnitOfWork,
+} from '../support/in-memory-execution.repository.js';
 import InMemoryJobQueue from '../support/in-memory-job.queue.js';
 
 const DT_YAML = `
@@ -98,10 +107,17 @@ describe('Executions & OpenAPI (e2e)', () => {
 
     const config = new ConfigService();
     const credRepo = new InMemoryCredentialRepository();
+    const grantRepo = new InMemoryExecutionGrantRepository();
+    const purgeQueue = new InMemoryCredentialPurgeQueue();
+    const credUow = new InMemoryCredentialUnitOfWork(
+      credRepo,
+      grantRepo,
+      purgeQueue,
+    );
     const provRepo = new InMemoryComputeProviderRepository();
     execRepo = new InMemoryExecutionRepository();
     jobQueue = new InMemoryJobQueue();
-    execRepo.setJobQueue(jobQueue);
+    const execUow = new InMemoryExecutionUnitOfWork(execRepo, jobQueue);
 
     const fakeDbHealth: IDatabaseHealthChecker = {
       checkAll: async () => ({
@@ -143,6 +159,9 @@ describe('Executions & OpenAPI (e2e)', () => {
     const fakeAdapterReg: IComputeProviderAdapterRegistry = {
       get: () => fakeAdapter,
     };
+    const fakeCapabilitiesLookup: IProviderCapabilitiesLookup = {
+      getCapabilities: () => fakeAdapter.capabilities,
+    };
 
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(ConfigService)
@@ -155,20 +174,26 @@ describe('Executions & OpenAPI (e2e)', () => {
       .useValue(keySet)
       .overrideProvider(SECRET_STORE)
       .useValue(new InMemorySecretStore())
-      .overrideProvider(CREDENTIAL_REPOSITORY)
+      .overrideProvider(CREDENTIAL_READ_REPOSITORY)
       .useValue(credRepo)
+      .overrideProvider(EXECUTION_GRANT_READ_REPOSITORY)
+      .useValue(grantRepo)
+      .overrideProvider(CREDENTIAL_UNIT_OF_WORK)
+      .useValue(credUow)
       .overrideProvider(CREDENTIAL_PURGE_QUEUE)
-      .useValue(new InMemoryCredentialPurgeQueue())
+      .useValue(purgeQueue)
       .overrideProvider(COMPUTE_PROVIDER_REPOSITORY)
       .useValue(provRepo)
-      .overrideProvider(EXECUTION_REPOSITORY)
+      .overrideProvider(EXECUTION_READ_REPOSITORY)
       .useValue(execRepo)
-      .overrideProvider(EXECUTION_FACT_RECORDER)
-      .useValue(execRepo)
+      .overrideProvider(EXECUTION_UNIT_OF_WORK)
+      .useValue(execUow)
       .overrideProvider(EXECUTION_JOB_QUEUE)
       .useValue(jobQueue)
       .overrideProvider(COMPUTE_PROVIDER_ADAPTER_REGISTRY)
       .useValue(fakeAdapterReg)
+      .overrideProvider(PROVIDER_CAPABILITIES_LOOKUP)
+      .useValue(fakeCapabilitiesLookup)
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -289,5 +314,30 @@ describe('Executions & OpenAPI (e2e)', () => {
       .post(`/execution-manager/executions/${execId}/terminate`)
       .set(aliceHeaders)
       .expect(409);
+  });
+
+  it('rejects a DT configuration URI with embedded credentials as 400 validation_failed without echoing it', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/execution-manager/me/executions')
+      .set('Authorization', `Bearer ${aliceJwt}`)
+      .set('Content-Type', 'application/yaml')
+      .send(
+        `${DT_YAML}
+---
+schema: dtaas/dt/external-service/v1alpha1
+name: broker
+endpoint: mqtt://dt:E2E-URI-SECRET@broker.example.org:1883`,
+      )
+      .expect(400);
+
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.type).toBe('urn:dtaas:error:validation_failed');
+    expect(res.body.issues).toEqual([
+      expect.objectContaining({
+        path: 'documents[3].endpoint',
+        message: expect.stringContaining('embedded credentials'),
+      }),
+    ]);
+    expect(JSON.stringify(res.body)).not.toContain('E2E-URI-SECRET');
   });
 });

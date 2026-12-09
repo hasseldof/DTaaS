@@ -59,12 +59,4 @@ export class AppError extends Error {
   }
 }
 
-export function describeError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (typeof error === 'string') {
-    return error;
-  }
-  return 'Unexpected error';
-}
+export { describeError } from './domain.error.js';

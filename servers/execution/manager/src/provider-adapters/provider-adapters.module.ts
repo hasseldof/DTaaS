@@ -9,6 +9,7 @@ import {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   DOCKER_CLIENT_FACTORY,
   GITLAB_CLIENT,
+  PROVIDER_CAPABILITIES_LOOKUP,
 } from './provider-adapters.tokens.js';
 
 @Module({
@@ -31,12 +32,11 @@ import {
       provide: COMPUTE_PROVIDER_ADAPTER_REGISTRY,
       useExisting: ComputeProviderAdapterRegistry,
     },
+    {
+      provide: PROVIDER_CAPABILITIES_LOOKUP,
+      useExisting: ComputeProviderAdapterRegistry,
+    },
   ],
-  exports: [
-    COMPUTE_PROVIDER_ADAPTER_REGISTRY,
-    ComputeProviderAdapterRegistry,
-    DockerComputeProviderAdapter,
-    GitLabComputeProviderAdapter,
-  ],
+  exports: [COMPUTE_PROVIDER_ADAPTER_REGISTRY, PROVIDER_CAPABILITIES_LOOKUP],
 })
 export default class ProviderAdaptersModule {}

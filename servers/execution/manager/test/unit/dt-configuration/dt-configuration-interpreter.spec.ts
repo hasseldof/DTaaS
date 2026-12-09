@@ -226,6 +226,65 @@ image: myorg/pendulum:1.0
     }
   });
 
+  it('rejects embedded credentials in asset, external-service and physical-twin URIs without echoing them', () => {
+    try {
+      interpreter.interpret([
+        minimalManifest,
+        minimalInfra,
+        {
+          schema: ASSET_V1ALPHA1_SCHEMA,
+          name: 'staged-git',
+          mode: 'stage',
+          targetPath: '/dt',
+          source: {
+            type: 'git',
+            uri: 'https://ci:glpat-SECRET@gitlab.example.org/dt/repo.git',
+          },
+        },
+        {
+          schema: ASSET_V1ALPHA1_SCHEMA,
+          name: 'linked-http',
+          mode: 'link',
+          source: {
+            type: 'http',
+            uri: 'https://user:SECRET@files.example.org/data.csv',
+          },
+        },
+        {
+          schema: ASSET_V1ALPHA1_SCHEMA,
+          name: 'linked-s3',
+          mode: 'link',
+          source: { type: 's3', uri: 's3://AKIA:SECRET@bucket/data.csv' },
+        },
+        {
+          schema: EXTERNAL_SERVICE_V1ALPHA1_SCHEMA,
+          name: 'broker',
+          endpoint: 'mqtt://dt:SECRET@broker.example.org:1883',
+        },
+        {
+          schema: PHYSICAL_TWIN_V1ALPHA1_SCHEMA,
+          name: 'robot',
+          connections: [{ endpoint: 'opc.tcp://op:SECRET@robot.lab:4840' }],
+        },
+      ]);
+      throw new Error('expected failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigurationValidationError);
+      const issues = (err as ConfigurationValidationError).issues;
+      expect(issues.map((i) => i.path)).toEqual([
+        'documents[2].source.uri',
+        'documents[3].source.uri',
+        'documents[4].source.uri',
+        'documents[5].endpoint',
+        'documents[6].connections.0.endpoint',
+      ]);
+      expect(issues.every((i) => /embedded credentials/.test(i.message))).toBe(
+        true,
+      );
+      expect(JSON.stringify(issues)).not.toContain('SECRET');
+    }
+  });
+
   it('rejects dangling physical-twin via references, credentialRef on via, and empty physical-twin', () => {
     try {
       interpreter.interpret([

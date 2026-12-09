@@ -6,10 +6,14 @@ import GitLabComputeProviderAdapter from './gitlab/gitlab.adapter.js';
 import type {
   IComputeProviderAdapter,
   IComputeProviderAdapterRegistry,
+  IProviderCapabilitiesLookup,
 } from './interfaces/compute-provider-adapter.interface.js';
+import type { ProviderCapabilities } from './provider-adapters.types.js';
 
 @Injectable()
-export default class ComputeProviderAdapterRegistry implements IComputeProviderAdapterRegistry {
+export default class ComputeProviderAdapterRegistry
+  implements IComputeProviderAdapterRegistry, IProviderCapabilitiesLookup
+{
   private readonly adapters: ReadonlyMap<ProviderKind, IComputeProviderAdapter>;
 
   constructor(
@@ -31,5 +35,9 @@ export default class ComputeProviderAdapterRegistry implements IComputeProviderA
       );
     }
     return adapter;
+  }
+
+  getCapabilities(kind: ProviderKind): ProviderCapabilities {
+    return this.get(kind).capabilities;
   }
 }

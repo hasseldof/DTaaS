@@ -6,9 +6,16 @@ import {
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
+import {
+  createRemoteJWKSet,
+  errors,
+  jwtVerify,
+  type JWTVerifyGetKey,
+} from 'jose';
+import { describeError } from '../common/errors/app.error.js';
 import { CONFIG_SERVICE, type IConfig } from '../config/config.interface.js';
 import type { AuthSettings } from '../config/config.types.js';
+import { IdentityProviderUnavailableError } from './auth.errors.js';
 import { CLAIM_MAPPER, OIDC_KEY_SET } from './auth.tokens.js';
 import type { CallerIdentity } from './auth.types.js';
 import type { IClaimMapper } from './interfaces/claim-mapper.interface.js';
@@ -31,15 +38,23 @@ interface OidcDiscoveryDoc {
 
 const DISCOVERY_TIMEOUT_MS = 5000;
 
+function throwIdentityProviderUnavailable(error: unknown): never {
+  throw new IdentityProviderUnavailableError(describeError(error));
+}
+
 async function discoverJwksUri(issuerUrl: string): Promise<string> {
   const base = issuerUrl.replace(/\/+$/, '');
   const response = await fetch(`${base}/.well-known/openid-configuration`, {
     signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-  });
+  }).catch(throwIdentityProviderUnavailable);
   if (!response.ok) {
-    throw new Error(`OIDC discovery failed with status ${response.status}`);
+    throw new IdentityProviderUnavailableError(
+      `OIDC discovery failed with status ${response.status}`,
+    );
   }
-  const doc = (await response.json()) as OidcDiscoveryDoc;
+  const doc = (await response
+    .json()
+    .catch(throwIdentityProviderUnavailable)) as OidcDiscoveryDoc;
   if (
     typeof doc.issuer !== 'string' ||
     doc.issuer.replace(/\/+$/, '') !== base
@@ -50,6 +65,25 @@ async function discoverJwksUri(issuerUrl: string): Promise<string> {
     throw new Error('OIDC discovery document missing jwks_uri');
   }
   return doc.jwks_uri;
+}
+
+// jose fetches the JWKS inside jwtVerify and throws its generic JOSEError only for that fetch.
+function isJwksFetchFailure(error: unknown): boolean {
+  if (!(error instanceof errors.JOSEError)) return true;
+  return (
+    error instanceof errors.JWKSTimeout || error.code === errors.JOSEError.code
+  );
+}
+
+function reportJwksOutages(keySet: JWTVerifyGetKey): JWTVerifyGetKey {
+  return async (protectedHeader, token) => {
+    try {
+      return await keySet(protectedHeader, token);
+    } catch (error: unknown) {
+      if (!isJwksFetchFailure(error)) throw error;
+      throw new IdentityProviderUnavailableError(describeError(error));
+    }
+  };
 }
 
 @Injectable()
@@ -90,7 +124,7 @@ export default class OidcTokenVerifier implements ITokenVerifier, OnModuleInit {
 
     try {
       const keySet = await this.resolveKeySet(settings);
-      const { payload } = await jwtVerify(rawJwt, keySet, {
+      const { payload } = await jwtVerify(rawJwt, reportJwksOutages(keySet), {
         algorithms: ALLOWED_JWT_ALGORITHMS,
         issuer: settings.issuerUrl,
         audience: settings.audience,
@@ -99,7 +133,12 @@ export default class OidcTokenVerifier implements ITokenVerifier, OnModuleInit {
       });
       return this.claimMapper.mapClaims(payload);
     } catch (error: unknown) {
-      if (error instanceof UnauthorizedException) throw error;
+      if (
+        error instanceof UnauthorizedException ||
+        error instanceof IdentityProviderUnavailableError
+      ) {
+        throw error;
+      }
       throw new UnauthorizedException('Invalid or expired bearer token');
     }
   }

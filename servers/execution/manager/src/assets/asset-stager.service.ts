@@ -60,8 +60,7 @@ export default class AssetStagerService implements IAssetStager {
 
     const grouped = new Map<StagedAssetSource['type'], StagedSourceItem[]>();
     artifacts.forEach((artifact, index) => {
-      const credential =
-        credentials[`staged:${artifact.name}`] ?? credentials[artifact.name];
+      const credential = credentials[`staged:${artifact.name}`];
       const list = grouped.get(artifact.source.type) ?? [];
       list.push({ index, artifact, credential });
       grouped.set(artifact.source.type, list);

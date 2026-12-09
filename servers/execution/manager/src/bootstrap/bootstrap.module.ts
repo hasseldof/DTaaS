@@ -6,6 +6,5 @@ import BootstrapSyncService from './bootstrap-sync.service.js';
 @Module({
   imports: [CredentialsModule, ProviderRegistryModule],
   providers: [BootstrapSyncService],
-  exports: [BootstrapSyncService],
 })
 export default class BootstrapModule {}

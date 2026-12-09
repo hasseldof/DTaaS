@@ -5,9 +5,17 @@ import {
   type ArgumentsHost,
 } from '@nestjs/common';
 import { AppError } from '../../../src/common/errors/app.error.js';
+import {
+  DomainValidationError,
+  EntityConflictError,
+  EntityForbiddenError,
+  EntityNotFoundError,
+} from '../../../src/common/errors/domain.error.js';
 import ProblemDetailsFilter, {
   type ProblemDetailsBody,
 } from '../../../src/common/errors/problem-details.filter.js';
+import { SecretStoreUnavailableError } from '../../../src/credentials/credentials.errors.js';
+import { DatabaseLockTimeoutError } from '../../../src/database/database.errors.js';
 
 function createHttpHost() {
   const headers = new Map<string, string>();
@@ -111,22 +119,73 @@ describe('ProblemDetailsFilter', () => {
     expect(result.body?.detail).toBe('first; second');
   });
 
-  it('maps PostgreSQL 55P03 lock_timeout errors to 503 service_unavailable', () => {
-    const { host, getResult } = createHttpHost();
-    const pgErr = Object.assign(
-      new Error('canceling statement due to lock timeout'),
-      { code: '55P03' },
-    );
-    filter.catch(pgErr, host);
+  it('maps DatabaseLockTimeoutError and domain errors to exact RFC 9457 Problem Details', () => {
+    const cases = [
+      {
+        error: new DatabaseLockTimeoutError(),
+        status: 503,
+        type: 'urn:dtaas:error:service_unavailable',
+        title: 'Service Unavailable',
+        detail: 'Execution lock timed out; please retry shortly',
+      },
+      {
+        error: new EntityNotFoundError('Execution was not found'),
+        status: 404,
+        type: 'urn:dtaas:error:not_found',
+        title: 'Not Found',
+        detail: 'Execution was not found',
+      },
+      {
+        error: new EntityForbiddenError('Operation is forbidden'),
+        status: 403,
+        type: 'urn:dtaas:error:forbidden',
+        title: 'Forbidden',
+        detail: 'Operation is forbidden',
+      },
+      {
+        error: new EntityConflictError('Credential is being deleted'),
+        status: 409,
+        type: 'urn:dtaas:error:conflict',
+        title: 'Conflict',
+        detail: 'Credential is being deleted',
+      },
+      {
+        error: new DomainValidationError('Wrong credential host'),
+        status: 400,
+        type: 'urn:dtaas:error:bad_request',
+        title: 'Bad Request',
+        detail: 'Wrong credential host',
+      },
+    ];
 
-    const result = getResult();
-    expect(result.statusCode).toBe(503);
-    expect(result.headers.get('content-type')).toBe('application/problem+json');
-    expect(result.body).toEqual({
+    for (const c of cases) {
+      const { host, getResult } = createHttpHost();
+      filter.catch(c.error, host);
+
+      const result = getResult();
+      expect(result.statusCode).toBe(c.status);
+      expect(result.headers.get('content-type')).toBe(
+        'application/problem+json',
+      );
+      expect(result.body).toEqual({
+        type: c.type,
+        title: c.title,
+        status: c.status,
+        detail: c.detail,
+      });
+    }
+  });
+
+  it('maps SecretStoreUnavailableError to 503 service_unavailable', () => {
+    const { host, getResult } = createHttpHost();
+    filter.catch(new SecretStoreUnavailableError(), host);
+
+    expect(getResult().statusCode).toBe(503);
+    expect(getResult().body).toEqual({
       type: 'urn:dtaas:error:service_unavailable',
       title: 'Service Unavailable',
       status: 503,
-      detail: 'Execution lock timed out; please retry shortly',
+      detail: 'Credential store is transiently unreachable',
     });
   });
 

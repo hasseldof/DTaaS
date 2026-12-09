@@ -16,6 +16,7 @@ export type {
   OwnerType,
   ReadScopeFilter,
 } from './auth.types.js';
+export { IdentityProviderUnavailableError } from './auth.errors.js';
 export { CurrentCaller } from './current-caller.decorator.js';
 export { default as AccessPolicy } from './access.policy.js';
 export { default as DtaasAuthModule } from './auth.module.js';

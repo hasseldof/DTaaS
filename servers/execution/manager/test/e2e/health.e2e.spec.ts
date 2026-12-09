@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { Controller, Get, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import {
+  createLocalJWKSet,
+  errors,
+  exportJWK,
+  generateKeyPair,
+  type JWTVerifyGetKey,
+  SignJWT,
+} from 'jose';
 import request from 'supertest';
 import AppModule from '../../src/app.module.js';
 import {
@@ -28,6 +35,7 @@ class ProbeAuthController {
 describe('Health & Auth Guard (e2e)', () => {
   let app: INestApplication;
   let dbHealthy = true;
+  let jwksReachable = true;
   let validJwt = '';
 
   beforeAll(async () => {
@@ -37,7 +45,11 @@ describe('Health & Auth Guard (e2e)', () => {
       kid: 'e2e-1',
       alg: 'RS256',
     };
-    const keySet = createLocalJWKSet({ keys: [jwk] });
+    const localKeySet = createLocalJWKSet({ keys: [jwk] });
+    const keySet: JWTVerifyGetKey = async (header, token) => {
+      if (!jwksReachable) throw new errors.JWKSTimeout();
+      return localKeySet(header, token);
+    };
 
     process.env.EXECUTION_MANAGER_AUTH_MODE = 'oidc';
     process.env.EXECUTION_MANAGER_AUTH_ISSUER_URL = 'https://auth.example.org';
@@ -147,5 +159,21 @@ describe('Health & Auth Guard (e2e)', () => {
       .set('Authorization', `Bearer ${validJwt}`)
       .expect(200)
       .expect({ sub: 'alice-e2e' });
+  });
+
+  it('answers 503 Problem Details without WWW-Authenticate while the JWKS cannot be fetched', async () => {
+    jwksReachable = false;
+    try {
+      const res = await request(app.getHttpServer())
+        .get('/execution-manager/probe-auth')
+        .set('Authorization', `Bearer ${validJwt}`)
+        .expect(503);
+
+      expect(res.headers['content-type']).toContain('application/problem+json');
+      expect(res.headers['www-authenticate']).toBeUndefined();
+      expect(res.body.type).toBe('urn:dtaas:error:service_unavailable');
+    } finally {
+      jwksReachable = true;
+    }
   });
 });

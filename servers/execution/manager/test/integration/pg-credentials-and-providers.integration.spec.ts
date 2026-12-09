@@ -3,7 +3,9 @@ import type { Pool } from 'pg';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
 import { OpenBaoSecretStore } from '../../src/credentials/index.js';
 import PgBossCredentialPurgeQueue from '../../src/credentials/queue/pg-boss-credential-purge.queue.js';
-import PgCredentialRepository from '../../src/credentials/repositories/pg-credential.repository.js';
+import PgCredentialReadRepository from '../../src/credentials/repositories/pg-credential-read.repository.js';
+import PgCredentialUnitOfWork from '../../src/credentials/repositories/pg-credential.uow.js';
+import PgExecutionGrantReadRepository from '../../src/credentials/repositories/pg-execution-grant-read.repository.js';
 import PgComputeProviderRepository from '../../src/provider-registry/repositories/pg-compute-provider.repository.js';
 import { defineComputeProviderRepositoryContract } from '../contracts/compute-provider-repository.contract.js';
 import { defineCredentialRepositoryContract } from '../contracts/credential-repository.contract.js';
@@ -41,11 +43,18 @@ describeLive('PostgreSQL & OpenBao live integration', () => {
     await dropTestDatabase(provDb, provPool);
   });
 
-  defineCredentialRepositoryContract('PgCredentialRepository', async () => {
+  defineCredentialRepositoryContract('PgCredentialReadRepository', async () => {
     await credPool.query(
       'TRUNCATE TABLE execution_grant_binding, execution_grant, credential_metadata RESTART IDENTITY CASCADE',
     );
-    return { repo: new PgCredentialRepository(credPool) };
+    const noopOutboxFactory = {
+      createScopedOutbox: () => ({ schedulePurge: async () => undefined }),
+    };
+    return {
+      repo: new PgCredentialReadRepository(credPool),
+      grants: new PgExecutionGrantReadRepository(credPool),
+      uow: new PgCredentialUnitOfWork(noopOutboxFactory, credPool),
+    };
   });
 
   defineComputeProviderRepositoryContract(
@@ -73,11 +82,11 @@ describeLive('PostgreSQL & OpenBao live integration', () => {
     };
   });
 
-  it('enqueues pg-boss credential-purge atomically on softDelete, purges OpenBao secret, and marks purgedAt', async () => {
+  it('enqueues pg-boss credential-purge atomically via UoW on softDelete, purges OpenBao secret, and marks purgedAt', async () => {
     await credPool.query(
       'TRUNCATE TABLE execution_grant_binding, execution_grant, credential_metadata RESTART IDENTITY CASCADE',
     );
-    const repo = new PgCredentialRepository(credPool);
+    const repo = new PgCredentialReadRepository(credPool);
     const auth = getLiveOpenBaoAuth();
     const store = new OpenBaoSecretStore({
       url: LIVE_OPENBAO_URL,
@@ -91,6 +100,7 @@ describeLive('PostgreSQL & OpenBao live integration', () => {
     });
     const queue = new PgBossCredentialPurgeQueue(config);
     activeQueue = queue;
+    const uow = new PgCredentialUnitOfWork(queue, credPool);
 
     try {
       const id = generateUuidV7();
@@ -98,8 +108,8 @@ describeLive('PostgreSQL & OpenBao live integration', () => {
         kind: 'token',
         token: 'purge-me-secret-123',
       });
-      await repo.withTransaction((tx) =>
-        repo.insertMetadata(tx, {
+      await uow.run(({ credentials }) =>
+        credentials.create({
           id,
           name: 'purge-test',
           ownerType: 'user',
@@ -131,24 +141,31 @@ describeLive('PostgreSQL & OpenBao live integration', () => {
         const row = res.rows[0];
         if (row && row.purged_at === null) {
           await store.deleteManaged(row.secret_ref);
-          await repo.markPurged(credentialId, new Date());
+          await uow.run(({ credentials }) =>
+            credentials.markPurged(credentialId, new Date()),
+          );
           purgedResolve();
         }
       });
 
-      const marker = await repo.withTransaction((tx) =>
-        repo.markDeleting(tx, id, 30),
+      const reservation = await uow.run(({ credentials }) =>
+        credentials.acquireDeletionReservation(id, 30),
       );
-      expect(marker).toBeInstanceOf(Date);
+      expect(reservation.status).toBe('reserved');
+      if (reservation.status !== 'reserved') return;
 
-      await repo.withTransaction(async (tx) => {
-        const deleted = await repo.softDelete(tx, id, marker!, new Date());
+      await uow.run(async ({ credentials, purgeOutbox }) => {
+        const deleted = await credentials.softDelete(
+          id,
+          reservation.marker,
+          new Date(),
+        );
         expect(deleted).toBe(true);
-        await queue.enqueueCredentialPurge(tx, id);
+        await purgeOutbox.schedulePurge(id);
       });
 
       await purgedDone;
-      expect(await repo.findMetadataById(null, id)).toBeUndefined();
+      expect(await repo.findById(id)).toBeUndefined();
       const finalRes = await credPool.query<{
         deleted_at: Date | null;
         purged_at: Date | null;

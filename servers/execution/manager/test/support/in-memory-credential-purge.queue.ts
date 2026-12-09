@@ -1,18 +1,25 @@
 import type {
+  ICredentialPurgeOutbox,
   ICredentialPurgeQueue,
-  ICredentialTx,
 } from '../../src/credentials/index.js';
 
-export default class InMemoryCredentialPurgeQueue implements ICredentialPurgeQueue {
+export default class InMemoryCredentialPurgeQueue
+  implements ICredentialPurgeQueue, ICredentialPurgeOutbox
+{
   readonly enqueued: string[] = [];
   private worker?: (id: string) => Promise<void>;
 
-  async enqueueCredentialPurge(
-    _tx: ICredentialTx,
-    credentialMetadataId: string,
-  ): Promise<string | null> {
+  snapshot(): string[] {
+    return [...this.enqueued];
+  }
+
+  restore(snap: string[]): void {
+    this.enqueued.length = 0;
+    this.enqueued.push(...snap);
+  }
+
+  async schedulePurge(credentialMetadataId: string): Promise<void> {
     this.enqueued.push(credentialMetadataId);
-    return `job-${this.enqueued.length}`;
   }
 
   async startWorker(

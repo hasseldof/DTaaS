@@ -24,13 +24,6 @@ import OidcTokenVerifier from './oidc-token.verifier.js';
     HttpAuthzMapper,
     { provide: APP_GUARD, useClass: AuthGuard },
   ],
-  exports: [
-    TOKEN_VERIFIER,
-    CLAIM_MAPPER,
-    AUTHORIZATION_POLICY,
-    OidcTokenVerifier,
-    AccessPolicy,
-    HttpAuthzMapper,
-  ],
+  exports: [AUTHORIZATION_POLICY, HttpAuthzMapper],
 })
 export default class DtaasAuthModule {}

@@ -1,9 +1,24 @@
 import { beforeEach, describe, expect, it } from '@jest/globals';
-import { AccessPolicy, HttpAuthzMapper } from '../../../src/auth/index.js';
-import type { IConfig } from '../../../src/config/config.interface.js';
-import type { ICredentialBroker } from '../../../src/credentials/index.js';
+import type { Provider } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import {
+  AccessPolicy,
+  AUTHORIZATION_POLICY,
+  HttpAuthzMapper,
+} from '../../../src/auth/index.js';
+import { CLOCK_TOKEN } from '../../../src/common/utils/clock.js';
+import {
+  CONFIG_SERVICE,
+  type IConfig,
+} from '../../../src/config/config.interface.js';
+import {
+  CREDENTIAL_LOOKUP,
+  type ICredentialLookup,
+} from '../../../src/credentials/index.js';
+import {
+  COMPUTE_PROVIDER_REPOSITORY,
   ComputeProvidersService,
+  EXECUTION_PROVIDER_REFERENCE_CHECK,
   type IExecutionProviderReferenceCheck,
 } from '../../../src/provider-registry/index.js';
 import InMemoryComputeProviderRepository from '../../support/in-memory-compute-provider.repository.js';
@@ -18,8 +33,10 @@ describe('ComputeProvidersService', () => {
   let nowMs: number;
   let onValidateCall: (() => void) | undefined;
 
-  function makeService(): ComputeProvidersService {
-    const broker: ICredentialBroker = {
+  function makeService(
+    customExecCheck?: IExecutionProviderReferenceCheck,
+  ): ComputeProvidersService {
+    const credentialLookup: ICredentialLookup = {
       validateComputeProviderCredential: async (_scope, credId) => {
         if (onValidateCall) onValidateCall();
         if (!validCreds.has(credId)) {
@@ -27,11 +44,6 @@ describe('ComputeProvidersService', () => {
         }
       },
       resolveConfiguredCredentialId: async (_scope, name) => `resolved-${name}`,
-      createGrant: async () => {
-        throw new Error('unused');
-      },
-      resolveForExecution: async () => ({}),
-      revokeGrant: async () => {},
     };
 
     const execCheck: IExecutionProviderReferenceCheck = {
@@ -40,7 +52,7 @@ describe('ComputeProvidersService', () => {
 
     return new ComputeProvidersService(
       repo,
-      broker,
+      credentialLookup,
       new AccessPolicy(),
       new HttpAuthzMapper(),
       {
@@ -50,7 +62,7 @@ describe('ComputeProvidersService', () => {
         }),
       } as unknown as IConfig,
       { now: () => new Date(nowMs) },
-      execCheck,
+      customExecCheck ?? execCheck,
     );
   }
 
@@ -146,6 +158,71 @@ describe('ComputeProvidersService', () => {
     ).toBeUndefined();
   });
 
+  it('cannot be wired without the execution reference check, so the delete guard is never skipped', async () => {
+    const providers: Provider[] = [
+      ComputeProvidersService,
+      HttpAuthzMapper,
+      { provide: COMPUTE_PROVIDER_REPOSITORY, useValue: repo },
+      { provide: CREDENTIAL_LOOKUP, useValue: {} },
+      { provide: AUTHORIZATION_POLICY, useValue: new AccessPolicy() },
+      { provide: CONFIG_SERVICE, useValue: {} },
+      { provide: CLOCK_TOKEN, useValue: { now: () => new Date(nowMs) } },
+    ];
+
+    await expect(
+      Test.createTestingModule({ providers }).compile(),
+    ).rejects.toThrow(/EXECUTION_PROVIDER_REFERENCE_CHECK/);
+    const wired = await Test.createTestingModule({
+      providers: [
+        ...providers,
+        {
+          provide: EXECUTION_PROVIDER_REFERENCE_CHECK,
+          useValue: { hasActiveOrUnsettledExecutions: async () => false },
+        },
+      ],
+    }).compile();
+    expect(wired.get(ComputeProvidersService)).toBeInstanceOf(
+      ComputeProvidersService,
+    );
+  });
+
+  it('rejects Docker and GitLab URLs with embedded credentials without echoing them', async () => {
+    const service = makeService();
+    const common = {
+      os: 'linux',
+      arch: 'amd64',
+      maxJobDurationSec: 3600,
+      priority: 0,
+      capabilities: {},
+    };
+    const attempts = [
+      service.create(alice, {
+        ...common,
+        name: 'cred-docker',
+        providerKind: 'docker',
+        config: { url: 'https://ops:SECRET@docker.example.org:2376' },
+      }),
+      service.create(alice, {
+        ...common,
+        name: 'cred-gitlab',
+        providerKind: 'gitlab',
+        config: {
+          url: 'https://oauth2:glpat-SECRET@gitlab.example.org',
+          project: 'dtaas/runner',
+        },
+      }),
+    ];
+
+    for (const attempt of attempts) {
+      const error = await attempt.catch((e: unknown) => e as Error);
+      expect(error).toMatchObject({
+        status: 400,
+        message: expect.stringContaining('embedded credentials'),
+      });
+      expect((error as Error).message).not.toContain('SECRET');
+    }
+  });
+
   it('enforces FR28 delete guard (active/unsettled execution, expired marker takeover) and NF6 isolation', async () => {
     const service = makeService();
     const created = await service.create(alice, {
@@ -186,11 +263,6 @@ describe('ComputeProvidersService', () => {
       {
         validateComputeProviderCredential: async () => {},
         resolveConfiguredCredentialId: async () => '',
-        createGrant: async () => {
-          throw new Error('unused');
-        },
-        resolveForExecution: async () => ({}),
-        revokeGrant: async () => {},
       },
       new AccessPolicy(),
       new HttpAuthzMapper(),
@@ -219,5 +291,27 @@ describe('ComputeProvidersService', () => {
     nowMs += 31_000;
     await expect(service.delete(alice, created.id)).resolves.toBeUndefined();
     expect(await repo.findById(created.id)).toBeUndefined();
+  });
+
+  it('clears the deletion marker when the execution reference check throws', async () => {
+    const failure = new Error('executions database unavailable');
+    const service = makeService({
+      hasActiveOrUnsettledExecutions: async () => {
+        throw failure;
+      },
+    });
+    const created = await service.create(alice, {
+      name: 'alice-docker',
+      providerKind: 'docker',
+      os: 'linux',
+      arch: 'amd64',
+      maxJobDurationSec: 0,
+      priority: 0,
+      capabilities: {},
+      config: { url: 'http://docker:2375' },
+    });
+
+    await expect(service.delete(alice, created.id)).rejects.toBe(failure);
+    expect((await repo.findById(created.id))?.deletingAt).toBeNull();
   });
 });

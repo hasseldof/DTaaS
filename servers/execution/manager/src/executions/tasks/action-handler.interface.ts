@@ -10,7 +10,7 @@ import type {
 import type {
   ClaimedAction,
   FinishActionOutput,
-} from '../interfaces/execution-repository.interface.js';
+} from '../interfaces/execution-unit-of-work.interface.js';
 
 export interface ActionFence {
   markAttemptedMutation(): Promise<void>;
@@ -42,7 +42,6 @@ export interface ActionHandlerResult {
 
 export interface IActionHandler {
   readonly kinds: readonly ExecutionActionKind[];
-  timeoutSec(execution: ExecutionRecord, kind: ExecutionActionKind): number;
   validate?(claim: ClaimedAction): ActionHandlerResult | null;
   bindingKeys(execution: ExecutionRecord): readonly string[];
   execute(

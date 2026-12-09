@@ -1,65 +1,91 @@
 import type {
   ActionJobPayload,
+  ExecutionActionRequest,
+  ExecutionDomainEvent,
   ExecutionJobHandlers,
+  ExecutionObservationRequest,
   GrantRevokeJobPayload,
-  IExecutionTx,
+  IExecutionOutbox,
   IJobQueue,
   ObserveJobPayload,
 } from '../../src/executions/index.js';
-import type { ExecutionDomainEvent } from '../../src/mqtt/index.js';
 
-export default class InMemoryJobQueue implements IJobQueue {
-  private seq = 1;
-  readonly actions: Array<{ jobId: string; payload: ActionJobPayload }> = [];
+interface QueueSnapshot {
+  readonly actions: ActionJobPayload[];
+  readonly observations: ObserveJobPayload[];
+  readonly events: ExecutionDomainEvent[];
+  readonly grantRevokes: GrantRevokeJobPayload[];
+  readonly cancelledActionIds: Set<string>;
+}
+
+export default class InMemoryJobQueue implements IJobQueue, IExecutionOutbox {
+  readonly actions: ActionJobPayload[] = [];
   readonly observations: ObserveJobPayload[] = [];
   readonly events: ExecutionDomainEvent[] = [];
   readonly grantRevokes: GrantRevokeJobPayload[] = [];
-  readonly cancelledJobIds = new Set<string>();
+  readonly cancelledActionIds = new Set<string>();
+  readonly operationLog: Array<{
+    readonly op: 'cancel' | 'enqueue';
+    readonly actionId: string;
+  }> = [];
   private actionAbortControllers = new Map<string, AbortController>();
   private handlers?: ExecutionJobHandlers;
 
-  async enqueueAction(
-    _tx: IExecutionTx,
-    payload: ActionJobPayload,
-    _providerId: string,
-  ): Promise<string> {
-    const jobId = `job-act-${this.seq++}`;
-    this.actions.push({ jobId, payload });
-    this.actionAbortControllers.set(jobId, new AbortController());
-    return jobId;
+  snapshot(): QueueSnapshot {
+    return {
+      actions: [...this.actions],
+      observations: [...this.observations],
+      events: [...this.events],
+      grantRevokes: [...this.grantRevokes],
+      cancelledActionIds: new Set(this.cancelledActionIds),
+    };
+  }
+
+  restore(snap: QueueSnapshot): void {
+    this.actions.length = 0;
+    this.actions.push(...snap.actions);
+    this.observations.length = 0;
+    this.observations.push(...snap.observations);
+    this.events.length = 0;
+    this.events.push(...snap.events);
+    this.grantRevokes.length = 0;
+    this.grantRevokes.push(...snap.grantRevokes);
+    this.cancelledActionIds.clear();
+    for (const id of snap.cancelledActionIds) {
+      this.cancelledActionIds.add(id);
+    }
+  }
+
+  async enqueueAction(request: ExecutionActionRequest): Promise<void> {
+    this.operationLog.push({ op: 'enqueue', actionId: request.actionId });
+    this.actions.push({
+      actionId: request.actionId,
+      executionId: request.executionId,
+      kind: request.kind,
+    });
+    this.actionAbortControllers.set(request.actionId, new AbortController());
   }
 
   async enqueueObservation(
-    _tx: IExecutionTx | null,
-    executionId: string,
-    _providerId: string,
-  ): Promise<string> {
-    const jobId = `job-obs-${this.seq++}`;
-    this.observations.push({ executionId });
-    return jobId;
+    request: ExecutionObservationRequest,
+  ): Promise<void> {
+    this.observations.push({ executionId: request.executionId });
   }
 
-  async enqueueEvent(
-    _tx: IExecutionTx,
-    event: ExecutionDomainEvent,
-  ): Promise<string> {
+  async cancelAction(actionId: string): Promise<void> {
+    this.operationLog.push({ op: 'cancel', actionId });
+    this.cancelledActionIds.add(actionId);
+    this.actionAbortControllers.get(actionId)?.abort(new Error('Cancelled'));
+  }
+
+  async enqueueEvent(event: ExecutionDomainEvent): Promise<void> {
     this.events.push(event);
-    return `job-evt-${this.seq++}`;
   }
 
-  async enqueueGrantRevoke(
-    _tx: IExecutionTx,
-    executionId: string,
-  ): Promise<string> {
+  async enqueueGrantRevoke(executionId: string): Promise<void> {
     if (!this.grantRevokes.some((g) => g.executionId === executionId)) {
       this.grantRevokes.push({ executionId });
     }
-    return `job-rev-${this.seq++}`;
-  }
-
-  async cancelAction(jobId: string): Promise<void> {
-    this.cancelledJobIds.add(jobId);
-    this.actionAbortControllers.get(jobId)?.abort(new Error('Cancelled'));
   }
 
   async registerWorkers(handlers: ExecutionJobHandlers): Promise<void> {
@@ -76,13 +102,13 @@ export default class InMemoryJobQueue implements IJobQueue {
     ) {
       const nextAct = this.actions.shift();
       if (nextAct) {
-        if (this.cancelledJobIds.has(nextAct.jobId)) {
+        if (this.cancelledActionIds.has(nextAct.actionId)) {
           continue;
         }
         const ctrl =
-          this.actionAbortControllers.get(nextAct.jobId) ??
+          this.actionAbortControllers.get(nextAct.actionId) ??
           new AbortController();
-        await this.handlers.onAction(nextAct.payload, ctrl.signal);
+        await this.handlers.onAction(nextAct, ctrl.signal);
         continue;
       }
       const nextObs = this.observations.shift();

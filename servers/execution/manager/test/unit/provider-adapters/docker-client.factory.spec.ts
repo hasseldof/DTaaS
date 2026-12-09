@@ -1,4 +1,6 @@
-import { describe, expect, it } from '@jest/globals';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, jest } from '@jest/globals';
+import Dockerode from 'dockerode';
 import type { IConfig } from '../../../src/config/config.interface.js';
 import {
   DockerClientFactory,
@@ -9,12 +11,12 @@ import {
   toRegistryAuthConfig,
 } from '../../../src/provider-adapters/docker/docker-client.factory.js';
 import { isDockerUnreachableError } from '../../../src/provider-adapters/docker/docker.adapter.js';
-import { mapComputeProviderRow } from '../../../src/provider-registry/repositories/pg-compute-provider.mappers.js';
+import { mapComputeProviderRow } from '../../../src/provider-registry/repositories/pg-compute-provider.mapper.js';
+import { toPublicCredentialMetadata } from '../../../src/credentials/index.js';
 import {
   formatIsoTimestamp,
   mapCredentialRow,
-  toPublicCredentialMetadata,
-} from '../../../src/credentials/repositories/pg-credential.mappers.js';
+} from '../../../src/credentials/repositories/pg-credential.mapper.js';
 
 describe('DockerClientFactory, error helpers & persistence row mappers', () => {
   const cfg = {
@@ -64,6 +66,67 @@ describe('DockerClientFactory, error helpers & persistence row mappers', () => {
     );
     expect(isDockerUnreachableError(new Error('socket hang up'))).toBe(true);
     expect(DockerComputeProviderAdapter).toBeDefined();
+  });
+
+  it('passes the abort signal to the Docker archive upload', async () => {
+    const controller = new AbortController();
+    let uploadOptions: unknown;
+    const putArchiveSpy = jest
+      .spyOn(
+        Dockerode.Container.prototype as unknown as {
+          putArchive: (file: unknown, opts: unknown) => Promise<unknown>;
+        },
+        'putArchive',
+      )
+      .mockImplementation(async (_file, opts) => {
+        uploadOptions = opts;
+        return new PassThrough();
+      });
+    try {
+      const client = new DockerClientFactory(cfg).createClient({
+        url: 'http://docker.example.org:2375',
+      });
+      await client
+        .getContainer('cid-1')
+        .putArchive(new PassThrough(), '/', controller.signal);
+      expect(uploadOptions).toEqual({
+        path: '/',
+        abortSignal: controller.signal,
+      });
+    } finally {
+      putArchiveSpy.mockRestore();
+    }
+  });
+
+  it('rejects and releases a pull that is aborted while its request is in flight', async () => {
+    const controller = new AbortController();
+    const stream = new PassThrough();
+    const pullSpy = jest
+      .spyOn(
+        Dockerode.prototype as unknown as {
+          pull: (
+            image: string,
+            opts: unknown,
+            callback: (err: unknown, stream?: PassThrough) => void,
+          ) => void;
+        },
+        'pull',
+      )
+      .mockImplementation((_image, _opts, callback) => {
+        controller.abort();
+        callback(null, stream);
+      });
+    try {
+      const client = new DockerClientFactory(cfg).createClient({
+        url: 'http://docker.example.org:2375',
+      });
+      await expect(
+        client.pullImage('alpine:3.20', undefined, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(stream.destroyed).toBe(true);
+    } finally {
+      pullSpy.mockRestore();
+    }
   });
 
   it('maps compute_provider and credential_metadata SQL rows', () => {

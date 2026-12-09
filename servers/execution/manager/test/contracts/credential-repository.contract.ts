@@ -1,22 +1,28 @@
 import { describe, expect, it } from '@jest/globals';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
-import type { ICredentialRepository } from '../../src/credentials/index.js';
+import type {
+  ICredentialReadRepository,
+  ICredentialUnitOfWork,
+  IExecutionGrantReadRepository,
+} from '../../src/credentials/index.js';
 
 export function defineCredentialRepositoryContract(
   name: string,
-  createRepo: () => Promise<{
-    repo: ICredentialRepository;
+  createContext: () => Promise<{
+    repo: ICredentialReadRepository;
+    grants: IExecutionGrantReadRepository;
+    uow: ICredentialUnitOfWork;
     cleanup?: () => Promise<void>;
   }>,
 ): void {
-  describe(`ICredentialRepository contract (${name})`, () => {
+  describe(`ICredentialReadRepository & ICredentialUnitOfWork contract (${name})`, () => {
     it('enforces active-name uniqueness and allows re-enrolment after soft delete', async () => {
-      const { repo, cleanup } = await createRepo();
+      const { uow, cleanup } = await createContext();
       try {
         const id1 = generateUuidV7(1_700_000_000_000);
         const now = new Date('2026-12-01T10:00:00.000Z');
-        await repo.withTransaction((tx) =>
-          repo.insertMetadata(tx, {
+        await uow.run(({ credentials }) =>
+          credentials.create({
             id: id1,
             name: 'alice-git',
             ownerType: 'user',
@@ -32,8 +38,8 @@ export function defineCredentialRepositoryContract(
         );
 
         await expect(
-          repo.withTransaction((tx) =>
-            repo.insertMetadata(tx, {
+          uow.run(({ credentials }) =>
+            credentials.create({
               id: generateUuidV7(1_700_000_001_000),
               name: 'alice-git',
               ownerType: 'user',
@@ -49,24 +55,24 @@ export function defineCredentialRepositoryContract(
           ),
         ).rejects.toThrow(/already exists/i);
 
-        const marker = await repo.withTransaction((tx) =>
-          repo.markDeleting(tx, id1, 30),
+        const reservation = await uow.run(({ credentials }) =>
+          credentials.acquireDeletionReservation(id1, 30),
         );
-        expect(marker).toBeInstanceOf(Date);
+        expect(reservation.status).toBe('reserved');
+        if (reservation.status !== 'reserved') return;
 
-        const deleted = await repo.withTransaction((tx) =>
-          repo.softDelete(
-            tx,
+        const deleted = await uow.run(({ credentials }) =>
+          credentials.softDelete(
             id1,
-            marker!,
+            reservation.marker,
             new Date('2026-12-01T10:01:00.000Z'),
           ),
         );
         expect(deleted).toBe(true);
 
         const id2 = generateUuidV7(1_700_000_002_000);
-        const reenrolled = await repo.withTransaction((tx) =>
-          repo.insertMetadata(tx, {
+        const reenrolled = await uow.run(({ credentials }) =>
+          credentials.create({
             id: id2,
             name: 'alice-git',
             ownerType: 'user',
@@ -86,12 +92,12 @@ export function defineCredentialRepositoryContract(
       }
     });
 
-    it('fences clearDeleting and softDelete on expectedDeletingAt', async () => {
-      const { repo, cleanup } = await createRepo();
+    it('fences clearDeletionReservation, softDelete, and ensureActiveForBinding on reservation marker', async () => {
+      const { uow, cleanup } = await createContext();
       try {
         const id = generateUuidV7(1_700_000_000_000);
-        await repo.withTransaction((tx) =>
-          repo.insertMetadata(tx, {
+        await uow.run(({ credentials }) =>
+          credentials.create({
             id,
             name: 'cred-1',
             ownerType: 'user',
@@ -106,23 +112,46 @@ export function defineCredentialRepositoryContract(
           }),
         );
 
-        const marker = await repo.withTransaction((tx) =>
-          repo.markDeleting(tx, id, 30),
-        );
-        expect(marker).not.toBeNull();
-
-        const staleDate = new Date(marker!.getTime() - 10_000);
         await expect(
-          repo.withTransaction((tx) => repo.clearDeleting(tx, id, staleDate)),
+          uow.run(({ credentials }) =>
+            credentials.ensureActiveForBinding([id]),
+          ),
+        ).resolves.toBe(true);
+
+        const reservation = await uow.run(({ credentials }) =>
+          credentials.acquireDeletionReservation(id, 30),
+        );
+        expect(reservation.status).toBe('reserved');
+        if (reservation.status !== 'reserved') return;
+
+        // While reserved for deletion, ensureActiveForBinding rejects binding and a second reserve reports already_deleting
+        await expect(
+          uow.run(({ credentials }) =>
+            credentials.ensureActiveForBinding([id]),
+          ),
         ).resolves.toBe(false);
         await expect(
-          repo.withTransaction((tx) =>
-            repo.softDelete(tx, id, staleDate, new Date()),
+          uow.run(({ credentials }) =>
+            credentials.acquireDeletionReservation(id, 30),
+          ),
+        ).resolves.toEqual({ status: 'already_deleting' });
+
+        const staleDate = new Date(reservation.marker.getTime() - 10_000);
+        await expect(
+          uow.run(({ credentials }) =>
+            credentials.clearDeletionReservation(id, staleDate),
+          ),
+        ).resolves.toBe(false);
+        await expect(
+          uow.run(({ credentials }) =>
+            credentials.softDelete(id, staleDate, new Date()),
           ),
         ).resolves.toBe(false);
 
         await expect(
-          repo.withTransaction((tx) => repo.clearDeleting(tx, id, marker!)),
+          uow.run(({ credentials }) =>
+            credentials.clearDeletionReservation(id, reservation.marker),
+          ),
         ).resolves.toBe(true);
       } finally {
         if (cleanup) await cleanup();
@@ -130,16 +159,15 @@ export function defineCredentialRepositoryContract(
     });
 
     it('hides platform compute_provider credentials in listActive and tracks active grants', async () => {
-      const { repo, cleanup } = await createRepo();
+      const { repo, grants, uow, cleanup } = await createContext();
       try {
         const pProvId = generateUuidV7(1_700_000_000_000);
         const pAssetId = generateUuidV7(1_700_000_001_000);
         const userCredId = generateUuidV7(1_700_000_002_000);
         const now = new Date('2026-12-01T10:00:00.000Z');
 
-        await repo.withTransaction(async (tx) => {
-          await repo.syncConfigured(
-            tx,
+        await uow.run(async ({ credentials }) => {
+          await credentials.syncConfigured(
             [
               {
                 name: 'plat-gitlab',
@@ -160,7 +188,7 @@ export function defineCredentialRepositoryContract(
             ],
             now,
           );
-          await repo.insertMetadata(tx, {
+          await credentials.create({
             id: userCredId,
             name: 'alice-influx',
             ownerType: 'user',
@@ -191,8 +219,8 @@ export function defineCredentialRepositoryContract(
         expect(pProvId).not.toBe(pAssetId);
 
         const execId = generateUuidV7(1_700_000_003_000);
-        await repo.withTransaction((tx) =>
-          repo.insertGrant(tx, execId, now, [
+        await uow.run(({ grants: txGrants }) =>
+          txGrants.create(execId, now, [
             {
               executionId: execId,
               bindingKey: 'external_service:tsdb',
@@ -202,20 +230,12 @@ export function defineCredentialRepositoryContract(
           ]),
         );
 
-        const activeCount = await repo.withTransaction((tx) =>
-          repo.countActiveBindings(tx, userCredId),
-        );
-        expect(activeCount).toBe(1);
+        expect(await grants.countActiveBindings(userCredId)).toBe(1);
 
-        await repo.revokeGrant(
-          null,
-          execId,
-          new Date('2026-12-01T10:05:00.000Z'),
+        await uow.run(({ grants: txGrants }) =>
+          txGrants.revoke(execId, new Date('2026-12-01T10:05:00.000Z')),
         );
-        const afterRevoke = await repo.withTransaction((tx) =>
-          repo.countActiveBindings(tx, userCredId),
-        );
-        expect(afterRevoke).toBe(0);
+        expect(await grants.countActiveBindings(userCredId)).toBe(0);
       } finally {
         if (cleanup) await cleanup();
       }

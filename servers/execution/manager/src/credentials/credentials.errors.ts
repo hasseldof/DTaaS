@@ -1,11 +1,70 @@
+import {
+  DomainValidationError,
+  EntityConflictError,
+  EntityNotFoundError,
+  TransientInfrastructureError,
+} from '../common/errors/domain.error.js';
 import type { CredentialDomain } from './credentials.types.js';
 
-export class SecretStoreUnavailableError extends Error {
+export class CredentialAlreadyExistsError extends EntityConflictError {
+  constructor(name: string) {
+    super(`Credential "${name}" already exists in this scope`);
+  }
+}
+
+export class CredentialNotFoundError extends EntityNotFoundError {
+  constructor(message = 'Credential was not found') {
+    super(message);
+  }
+}
+
+export class ConfiguredCredentialNotFoundError extends EntityNotFoundError {
+  constructor(credentialName: string, ownerType: string) {
+    super(
+      `Configured credential "${credentialName}" was not found in scope "${ownerType}"`,
+    );
+  }
+}
+
+export type CredentialBindingErrorReason =
+  'not_found' | 'scope_mismatch' | 'domain_mismatch' | 'host_mismatch';
+
+export class CredentialBindingError extends DomainValidationError {
+  readonly reason: CredentialBindingErrorReason;
+
+  constructor(reason: CredentialBindingErrorReason, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export class CredentialBindingConflictError extends EntityConflictError {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export class CredentialPurgeQueueNotConfiguredError extends TransientInfrastructureError {
+  constructor(
+    message = 'Credential purge queue database URL is not configured',
+  ) {
+    super(message);
+  }
+}
+
+export class SecretStoreUnavailableError extends TransientInfrastructureError {
   readonly code = 'secret_store_unreachable' as const;
 
   constructor(message = 'Credential store is transiently unreachable') {
     super(message);
-    this.name = 'SecretStoreUnavailableError';
+  }
+}
+
+export class SecretWriteConflictError extends EntityConflictError {
+  constructor(
+    message = 'Credential secret was deleted or changed concurrently',
+  ) {
+    super(message);
   }
 }
 

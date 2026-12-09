@@ -20,11 +20,6 @@ export default class StopHandler implements IActionHandler {
     @Inject(CONFIG_SERVICE) private readonly config: IConfig,
   ) {}
 
-  timeoutSec(): number {
-    const cfg = this.config.getExecutions();
-    return cfg.dockerDefaultStopTimeoutSec + cfg.observeTimeoutSec;
-  }
-
   bindingKeys(): readonly string[] {
     return ['compute_provider'];
   }

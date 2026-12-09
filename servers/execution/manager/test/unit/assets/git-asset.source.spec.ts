@@ -6,8 +6,11 @@ import tar from 'tar-stream';
 import { ArchiveBudgetTracker } from '../../../src/assets/asset-archive.builder.js';
 import type { AssetBatchContext } from '../../../src/assets/interfaces/asset-source.interface.js';
 import GitAssetSource from '../../../src/assets/sources/git-asset.source.js';
+import { AssetSourceUnavailableError } from '../../../src/assets/index.js';
 import {
+  assertHttpsGitUrl,
   buildGitAuthEnv,
+  checkoutGitRepo,
   resolveGitRefspec,
   scrubGitSecrets,
   type GitExecFn,
@@ -61,6 +64,71 @@ describe('GitAssetSource & git-cli.utils', () => {
     expect(() => resolveGitRefspec({ branch: 'main', tag: 'main' })).toThrow(
       /at most one/i,
     );
+  });
+
+  it('rejects Git URIs with embedded credentials without echoing them', () => {
+    let message = '';
+    try {
+      assertHttpsGitUrl('https://ci:glpat-SECRET@gitlab.example.org/r.git');
+    } catch (error: unknown) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/embedded credentials/);
+    expect(message).not.toContain('SECRET');
+  });
+
+  it('raises a transient error for Git network, 429/5xx and timeout failures and keeps other failures permanent', async () => {
+    const access =
+      "fatal: unable to access 'https://gitlab.example.org/r.git/':";
+    const abortError = () =>
+      Object.assign(new Error('The operation was aborted'), {
+        name: 'AbortError',
+      });
+    const classify = async (failure: unknown, signal?: AbortSignal) => {
+      const runGit: GitExecFn = async (args) => {
+        if (args.includes('fetch')) throw failure;
+        return { stdout: '', stderr: '' };
+      };
+      const error = await checkoutGitRepo(
+        runGit,
+        'https://gitlab.example.org/r.git',
+        'unused-dir',
+        { timeoutMs: 1000, signal },
+      ).catch((e: unknown) => e);
+      return error instanceof AssetSourceUnavailableError
+        ? 'transient'
+        : (error as { status?: number }).status;
+    };
+
+    const transient = [
+      new Error(`${access} Could not resolve host: gitlab.example.org`),
+      new Error(
+        `${access} Failed to connect to gitlab.example.org port 443 after 3 ms: Couldn't connect to server`,
+      ),
+      new Error(`${access} The requested URL returned error: 503`),
+      new Error(
+        "fatal: rate limited by 'https://gitlab.example.org/r.git/', please try again later",
+      ),
+      new Error(
+        'error: RPC failed; curl 18 transfer closed with outstanding read data remaining\nfatal: early EOF',
+      ),
+      abortError(),
+    ];
+    const permanent = [
+      new Error(`${access} The requested URL returned error: 403`),
+      new Error(
+        'error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\nfatal: the remote end hung up unexpectedly',
+      ),
+      new Error("fatal: couldn't find remote ref refs/heads/missing"),
+    ];
+
+    expect(await Promise.all(transient.map((f) => classify(f)))).toEqual(
+      transient.map(() => 'transient'),
+    );
+    expect(await Promise.all(permanent.map((f) => classify(f)))).toEqual(
+      permanent.map(() => 400),
+    );
+    expect(await classify(abortError(), AbortSignal.abort())).toBe(400);
   });
 
   it('rejects non-HTTPS or option-injected URIs and scrubs tokens and basic headers', async () => {

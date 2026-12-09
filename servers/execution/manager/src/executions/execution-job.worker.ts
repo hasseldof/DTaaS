@@ -4,20 +4,16 @@ import {
   type OnApplicationBootstrap,
 } from '@nestjs/common';
 import {
-  CREDENTIAL_BROKER,
-  type ICredentialBroker,
+  EXECUTION_GRANT_SERVICE,
+  type IExecutionGrantService,
 } from '../credentials/index.js';
 import {
   EXECUTION_EVENT_PUBLISHER,
-  type ExecutionDomainEvent,
   type IExecutionEventPublisher,
 } from '../mqtt/index.js';
-import ExecutionReconciler from './execution.reconciler.js';
-import {
-  EXECUTION_FACT_RECORDER,
-  EXECUTION_JOB_QUEUE,
-} from './executions.tokens.js';
-import type { IExecutionFactRecorder } from './interfaces/execution-repository.interface.js';
+import type { ExecutionDomainEvent } from './domain/execution-events.js';
+import ExecutionReconciliationService from './execution-reconciliation.service.js';
+import { EXECUTION_JOB_QUEUE } from './executions.tokens.js';
 import type {
   ActionJobPayload,
   DeadLetterPayload,
@@ -25,22 +21,20 @@ import type {
   IJobQueue,
   ObserveJobPayload,
 } from './interfaces/job-queue.interface.js';
-import ActionRunner from './tasks/action.runner.js';
-import ObservationRunner from './tasks/observation.runner.js';
+import ActionExecutionService from './tasks/action-execution.service.js';
+import ExecutionObservationService from './tasks/execution-observation.service.js';
 
 @Injectable()
 export default class ExecutionJobWorker implements OnApplicationBootstrap {
   constructor(
     @Inject(EXECUTION_JOB_QUEUE) private readonly jobQueue: IJobQueue,
-    @Inject(EXECUTION_FACT_RECORDER)
-    private readonly factRecorder: IExecutionFactRecorder,
-    private readonly actionRunner: ActionRunner,
-    private readonly observationRunner: ObservationRunner,
-    private readonly reconciler: ExecutionReconciler,
+    private readonly actionExecutionService: ActionExecutionService,
+    private readonly observationService: ExecutionObservationService,
+    private readonly reconciliationService: ExecutionReconciliationService,
     @Inject(EXECUTION_EVENT_PUBLISHER)
     private readonly eventPublisher: IExecutionEventPublisher,
-    @Inject(CREDENTIAL_BROKER)
-    private readonly credentialBroker: ICredentialBroker,
+    @Inject(EXECUTION_GRANT_SERVICE)
+    private readonly executionGrantService: IExecutionGrantService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -59,9 +53,9 @@ export default class ExecutionJobWorker implements OnApplicationBootstrap {
     jobSignal: AbortSignal,
   ): Promise<void> {
     try {
-      await this.actionRunner.run(payload, jobSignal);
+      await this.actionExecutionService.execute(payload, jobSignal);
     } finally {
-      await this.reconciler.wake(payload.executionId);
+      await this.reconciliationService.wake(payload.executionId);
     }
   }
 
@@ -70,22 +64,19 @@ export default class ExecutionJobWorker implements OnApplicationBootstrap {
     jobSignal: AbortSignal,
   ): Promise<void> {
     try {
-      await this.observationRunner.run(payload.executionId, jobSignal);
+      await this.observationService.observe(payload.executionId, jobSignal);
     } finally {
-      await this.reconciler.wake(payload.executionId);
+      await this.reconciliationService.wake(payload.executionId);
     }
   }
 
   async handleDeadLetter(payload: DeadLetterPayload): Promise<void> {
     const data = payload.data as { actionId?: unknown; executionId?: unknown };
     if (typeof data?.actionId === 'string') {
-      await this.factRecorder.interruptAction(
-        data.actionId,
-        typeof data.executionId === 'string' ? data.executionId : undefined,
-      );
+      await this.actionExecutionService.interruptAction(data.actionId);
     }
     if (typeof data?.executionId === 'string') {
-      await this.reconciler.wake(data.executionId);
+      await this.reconciliationService.wake(data.executionId);
     }
   }
 
@@ -94,6 +85,6 @@ export default class ExecutionJobWorker implements OnApplicationBootstrap {
   }
 
   async handleGrantRevoke(payload: GrantRevokeJobPayload): Promise<void> {
-    await this.credentialBroker.revokeGrant(payload.executionId);
+    await this.executionGrantService.revokeGrant(payload.executionId);
   }
 }

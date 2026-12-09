@@ -4,10 +4,16 @@ import {
   Logger,
   type OnModuleDestroy,
 } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import { PgBoss } from 'pg-boss';
 import { CONFIG_SERVICE, type IConfig } from '../../config/config.interface.js';
-import type { ICredentialPurgeQueue } from '../interfaces/credential-purge-queue.interface.js';
-import type { ICredentialTx } from '../interfaces/credential-repository.interface.js';
+import { asPgBossDb } from '../../database/pg-transaction.js';
+import { CredentialPurgeQueueNotConfiguredError } from '../credentials.errors.js';
+import type {
+  ICredentialPurgeOutbox,
+  ICredentialPurgeQueue,
+} from '../interfaces/credential-purge-queue.interface.js';
+import type { IPgCredentialPurgeOutboxFactory } from '../repositories/pg-credential-outbox.interface.js';
 
 const CREDENTIAL_PURGE_QUEUE_NAME = 'credential-purge';
 
@@ -17,7 +23,10 @@ interface CredentialPurgePayload {
 
 @Injectable()
 export default class PgBossCredentialPurgeQueue
-  implements ICredentialPurgeQueue, OnModuleDestroy
+  implements
+    ICredentialPurgeQueue,
+    IPgCredentialPurgeOutboxFactory,
+    OnModuleDestroy
 {
   private readonly logger = new Logger(PgBossCredentialPurgeQueue.name);
   private boss?: PgBoss;
@@ -25,17 +34,18 @@ export default class PgBossCredentialPurgeQueue
 
   constructor(@Inject(CONFIG_SERVICE) private readonly config: IConfig) {}
 
-  async enqueueCredentialPurge(
-    tx: ICredentialTx,
-    credentialMetadataId: string,
-  ): Promise<string | null> {
-    const boss = await this.ensureStarted();
-    if (!boss) return null;
-    return boss.send(
-      CREDENTIAL_PURGE_QUEUE_NAME,
-      { credentialMetadataId },
-      { db: tx },
-    );
+  createScopedOutbox(client: PoolClient): ICredentialPurgeOutbox {
+    const db = asPgBossDb(client);
+    return {
+      schedulePurge: async (credentialMetadataId: string) => {
+        const boss = await this.requireBoss();
+        await boss.send(
+          CREDENTIAL_PURGE_QUEUE_NAME,
+          { credentialMetadataId },
+          { db },
+        );
+      },
+    };
   }
 
   async startWorker(
@@ -63,6 +73,14 @@ export default class PgBossCredentialPurgeQueue
 
   async onModuleDestroy(): Promise<void> {
     await this.stop();
+  }
+
+  private async requireBoss(): Promise<PgBoss> {
+    const boss = await this.ensureStarted();
+    if (!boss) {
+      throw new CredentialPurgeQueueNotConfiguredError();
+    }
+    return boss;
   }
 
   private async ensureStarted(): Promise<PgBoss | undefined> {

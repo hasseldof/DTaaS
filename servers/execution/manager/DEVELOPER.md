@@ -51,20 +51,20 @@ npm run test:acceptance
 - `common/` — `AppError`, RFC 9457 `ProblemDetailsFilter`, YAML body middleware, clock & UUIDv7 utilities.
 - `auth/` — OIDC JWT verifier (`jose`), claim mapper, authorization policies, global `AuthGuard`.
 - `database/` — 3 isolated PostgreSQL pools, SQL migration runner, DB readiness check.
-- `dt-configuration/` — Dependency-isolated `0.1-alpha` parser/normalizer (`src/dt-configuration/` forbids Node/infra imports).
+- `dt-configuration/` — Dependency-isolated `v1alpha1` parser/normalizer (`src/dt-configuration/` forbids Node/infra imports).
 - `credentials/` — Credential metadata repository, OpenBao & in-memory stores, least-privilege execution grants, `pg-boss` purge queue.
 - `provider-registry/` — Compute-provider metadata repository, placement evaluator, YAML boot loader.
 - `bootstrap/` — Ordered startup sync for platform credentials & compute providers.
 - `assets/` — Asset stager (`git` + `inline` stores) building tar archives without leaking secrets.
 - `provider-adapters/` — `DockerComputeProviderAdapter` (socket proxy & mTLS, tmpfs RAM-only `/run/dt-runtime` bundle) and `GitLabComputeProviderAdapter` (parent-child pipeline bridge, `DTAAS_RUNTIME_CONFIG` file variable).
 - `mqtt/` — Resilient MQTT 3.1.1 client adapter and status notification publisher.
-- `executions/` — Control-loop reconciler, pure state policy (`execution.policy.ts`), `pg-boss` job worker, ticker, and REST controller.
+- `executions/` — REST controller, scheduler and reconciliation service, pure lifecycle and reconciliation rules (`domain/`), `pg-boss` job worker, action and observation task services, and PostgreSQL unit of work.
 - `openapi/` & `health/` — OpenAPI 3.1 generator and liveness/readiness probes.
 
 ## Module Structure (`test/`)
 
-- `test/unit/` — Unit tests per module plus `example-fixtures.spec.ts` validating `examples/dt-configs/*.yaml`.
+- `test/unit/` — Unit tests per module plus `dt-configuration/example-fixtures.spec.ts` validating `examples/dt-configs/*.yaml`.
 - `test/contracts/` — Reusable repository & secret-store contract suites shared by memory/unit and live PostgreSQL/OpenBao tests.
 - `test/e2e/` — Full NestJS HTTP app tests via Supertest.
 - `test/integration/` — Live Docker, PostgreSQL, OpenBao, RabbitMQ, and GitLab contract-double integration tests.
-- `test/acceptance/` — `@cucumber/cucumber` Gherkin features (`FR1`–`FR30`, `NF1`–`NF25`), fixtures, support world/hooks, and step definitions.
+- `test/acceptance/` — `@cucumber/cucumber` Gherkin features (`FR1`–`FR30`, `NF1`–`NF20`), fixtures, support world/hooks, and step definitions.

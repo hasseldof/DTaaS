@@ -4,17 +4,27 @@ import {
   Logger,
   type OnModuleDestroy,
 } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import { PgBoss } from 'pg-boss';
 import { CONFIG_SERVICE, type IConfig } from '../../config/config.interface.js';
-import type { ExecutionDomainEvent } from '../../mqtt/interfaces/execution-event-publisher.interface.js';
-import type { IExecutionTx } from '../interfaces/execution-repository.interface.js';
+import { asPgBossDb } from '../../database/pg-transaction.js';
+import type { ExecutionDomainEvent } from '../domain/execution-events.js';
+import type { ExecutionStatus } from '../domain/execution-lifecycle.js';
+import {
+  ExecutionActionEnqueueConflictError,
+  ExecutionQueueNotConfiguredError,
+} from '../executions.errors.js';
 import type {
   ActionJobPayload,
+  ExecutionActionRequest,
   ExecutionJobHandlers,
+  ExecutionObservationRequest,
   GrantRevokeJobPayload,
+  IExecutionOutbox,
   IJobQueue,
   ObserveJobPayload,
 } from '../interfaces/job-queue.interface.js';
+import type { IPgExecutionOutboxFactory } from '../repositories/pg-execution-outbox.interface.js';
 
 const QUEUE_DEAD = 'execution-dead';
 const QUEUE_ACTION = 'execution-action';
@@ -22,83 +32,237 @@ const QUEUE_OBSERVE = 'execution-observe';
 const QUEUE_EVENT = 'execution-event';
 const QUEUE_GRANT_REVOKE = 'grant-revoke';
 
+interface QueuedEventBase {
+  readonly eventId: string;
+  readonly executionId: string;
+  readonly ownerId: string;
+  readonly dtId: string;
+  readonly status: ExecutionStatus;
+  readonly occurredAt: string;
+}
+
+type QueuedExecutionEvent =
+  | (QueuedEventBase & {
+      readonly eventType: 'execution.status_changed';
+      readonly previousStatus: ExecutionStatus | null;
+      readonly outcome: {
+        readonly reason: string;
+        readonly detail: string | null;
+        readonly exitCode: number | null;
+        readonly at: string;
+      } | null;
+    })
+  | (QueuedEventBase & {
+      readonly eventType: 'execution.save_updated';
+      readonly save: {
+        readonly actionId: string;
+        readonly status: string;
+        readonly exitCode: number | null;
+        readonly failureReason: string | null;
+        readonly startedAt: string | null;
+        readonly finishedAt: string | null;
+      };
+    })
+  | (QueuedEventBase & {
+      readonly eventType: 'execution.reachability_changed';
+      readonly reachability: {
+        readonly isReachable: boolean;
+        readonly lastObservedAt: string | null;
+        readonly unreachableSince: string | null;
+        readonly lastAttemptAt: string;
+      };
+    });
+
+function serializeEventForQueue(
+  event: ExecutionDomainEvent,
+): QueuedExecutionEvent {
+  const base: QueuedEventBase = {
+    eventId: event.eventId,
+    executionId: event.executionId,
+    ownerId: event.ownerId,
+    dtId: event.dtId,
+    status: event.status,
+    occurredAt: event.occurredAt.toISOString(),
+  };
+
+  if (event.eventType === 'execution.status_changed') {
+    return {
+      ...base,
+      eventType: event.eventType,
+      previousStatus: event.previousStatus,
+      outcome: event.outcome
+        ? {
+            reason: event.outcome.reason,
+            detail: event.outcome.detail,
+            exitCode: event.outcome.exitCode,
+            at: event.outcome.at.toISOString(),
+          }
+        : null,
+    };
+  }
+  if (event.eventType === 'execution.save_updated') {
+    return {
+      ...base,
+      eventType: event.eventType,
+      save: {
+        actionId: event.save.actionId,
+        status: event.save.status,
+        exitCode: event.save.exitCode,
+        failureReason: event.save.failureReason,
+        startedAt: event.save.startedAt
+          ? event.save.startedAt.toISOString()
+          : null,
+        finishedAt: event.save.finishedAt
+          ? event.save.finishedAt.toISOString()
+          : null,
+      },
+    };
+  }
+  return {
+    ...base,
+    eventType: event.eventType,
+    reachability: {
+      isReachable: event.reachability.isReachable,
+      lastObservedAt: event.reachability.lastObservedAt
+        ? event.reachability.lastObservedAt.toISOString()
+        : null,
+      unreachableSince: event.reachability.unreachableSince
+        ? event.reachability.unreachableSince.toISOString()
+        : null,
+      lastAttemptAt: event.reachability.lastAttemptAt.toISOString(),
+    },
+  };
+}
+
+function hydrateEventFromQueue(
+  raw: QueuedExecutionEvent,
+): ExecutionDomainEvent {
+  const base = {
+    eventId: raw.eventId,
+    executionId: raw.executionId,
+    ownerId: raw.ownerId,
+    dtId: raw.dtId,
+    status: raw.status,
+    occurredAt: new Date(raw.occurredAt),
+  };
+
+  if (raw.eventType === 'execution.status_changed') {
+    return {
+      ...base,
+      eventType: raw.eventType,
+      previousStatus: raw.previousStatus,
+      outcome: raw.outcome
+        ? {
+            reason: raw.outcome.reason,
+            detail: raw.outcome.detail,
+            exitCode: raw.outcome.exitCode,
+            at: new Date(raw.outcome.at),
+          }
+        : null,
+    };
+  }
+  if (raw.eventType === 'execution.save_updated') {
+    return {
+      ...base,
+      eventType: raw.eventType,
+      save: {
+        actionId: raw.save.actionId,
+        status: raw.save.status,
+        exitCode: raw.save.exitCode,
+        failureReason: raw.save.failureReason,
+        startedAt: raw.save.startedAt ? new Date(raw.save.startedAt) : null,
+        finishedAt: raw.save.finishedAt ? new Date(raw.save.finishedAt) : null,
+      },
+    };
+  }
+  return {
+    ...base,
+    eventType: raw.eventType,
+    reachability: {
+      isReachable: raw.reachability.isReachable,
+      lastObservedAt: raw.reachability.lastObservedAt
+        ? new Date(raw.reachability.lastObservedAt)
+        : null,
+      unreachableSince: raw.reachability.unreachableSince
+        ? new Date(raw.reachability.unreachableSince)
+        : null,
+      lastAttemptAt: new Date(raw.reachability.lastAttemptAt),
+    },
+  };
+}
+
 @Injectable()
-export default class PgBossJobQueue implements IJobQueue, OnModuleDestroy {
+export default class PgBossJobQueue
+  implements IJobQueue, IPgExecutionOutboxFactory, OnModuleDestroy
+{
   private readonly logger = new Logger(PgBossJobQueue.name);
   private boss?: PgBoss;
   private startPromise?: Promise<PgBoss | undefined>;
 
   constructor(@Inject(CONFIG_SERVICE) private readonly config: IConfig) {}
 
-  async enqueueAction(
-    tx: IExecutionTx,
-    payload: ActionJobPayload,
-    providerId: string,
-    expireInSec = 900,
-  ): Promise<string | null> {
-    const boss = await this.ensureStarted();
-    if (!boss) return null;
-    return boss.send(QUEUE_ACTION, payload, {
-      db: tx,
-      singletonKey: payload.executionId,
-      group: { id: providerId, tier: payload.kind },
-      expireInSeconds: Math.max(30, expireInSec),
-      heartbeatSeconds: this.config.getExecutions().actionHeartbeatSec,
-      retryLimit: 0,
-      deadLetter: QUEUE_DEAD,
-    });
-  }
-
-  async enqueueObservation(
-    tx: IExecutionTx | null,
-    executionId: string,
-    providerId: string,
-  ): Promise<string | null> {
-    const boss = await this.ensureStarted();
-    if (!boss) return null;
-    return boss.send(
-      QUEUE_OBSERVE,
-      { executionId },
-      {
-        ...(tx ? { db: tx } : {}),
-        singletonKey: executionId,
-        group: { id: providerId, tier: 'observe' },
-        expireInSeconds: Math.max(
-          30,
-          this.config.getExecutions().observeTimeoutSec + 15,
-        ),
-        retryLimit: 0,
-        deadLetter: QUEUE_DEAD,
+  createScopedOutbox(client: PoolClient): IExecutionOutbox {
+    const db = asPgBossDb(client);
+    return {
+      enqueueAction: async (request: ExecutionActionRequest) => {
+        const boss = await this.requireBoss();
+        const payload: ActionJobPayload = {
+          actionId: request.actionId,
+          executionId: request.executionId,
+          kind: request.kind,
+        };
+        const jobId = await boss.send(QUEUE_ACTION, payload, {
+          id: request.actionId,
+          db,
+          singletonKey: request.executionId,
+          group: { id: request.computeProviderId, tier: request.kind },
+          expireInSeconds: Math.max(30, request.timeoutSec + 30),
+          heartbeatSeconds: this.config.getExecutions().actionHeartbeatSec,
+          retryLimit: 0,
+          deadLetter: QUEUE_DEAD,
+        });
+        if (jobId === null) {
+          throw new ExecutionActionEnqueueConflictError(
+            request.executionId,
+            request.actionId,
+          );
+        }
       },
-    );
-  }
-
-  async enqueueEvent(
-    tx: IExecutionTx,
-    event: ExecutionDomainEvent,
-  ): Promise<string | null> {
-    const boss = await this.ensureStarted();
-    if (!boss) return null;
-    return boss.send(QUEUE_EVENT, event, { db: tx });
-  }
-
-  async enqueueGrantRevoke(
-    tx: IExecutionTx,
-    executionId: string,
-  ): Promise<string | null> {
-    const boss = await this.ensureStarted();
-    if (!boss) return null;
-    return boss.send(
-      QUEUE_GRANT_REVOKE,
-      { executionId },
-      { db: tx, singletonKey: executionId },
-    );
-  }
-
-  async cancelAction(jobId: string): Promise<void> {
-    const boss = await this.ensureStarted();
-    if (!boss) return;
-    await boss.cancel(QUEUE_ACTION, jobId);
+      enqueueObservation: async (request: ExecutionObservationRequest) => {
+        const boss = await this.requireBoss();
+        await boss.send(
+          QUEUE_OBSERVE,
+          { executionId: request.executionId },
+          {
+            db,
+            singletonKey: request.executionId,
+            group: { id: request.computeProviderId, tier: 'observe' },
+            expireInSeconds: Math.max(
+              30,
+              this.config.getExecutions().observeTimeoutSec + 15,
+            ),
+            retryLimit: 0,
+            deadLetter: QUEUE_DEAD,
+          },
+        );
+      },
+      cancelAction: async (actionId: string) => {
+        const boss = await this.requireBoss();
+        await boss.cancel(QUEUE_ACTION, actionId, { db });
+      },
+      enqueueEvent: async (event: ExecutionDomainEvent) => {
+        const boss = await this.requireBoss();
+        await boss.send(QUEUE_EVENT, serializeEventForQueue(event), { db });
+      },
+      enqueueGrantRevoke: async (executionId: string) => {
+        const boss = await this.requireBoss();
+        await boss.send(
+          QUEUE_GRANT_REVOKE,
+          { executionId },
+          { db, singletonKey: executionId },
+        );
+      },
+    };
   }
 
   async registerWorkers(handlers: ExecutionJobHandlers): Promise<void> {
@@ -134,9 +298,9 @@ export default class PgBossJobQueue implements IJobQueue, OnModuleDestroy {
       }
     });
 
-    await boss.work<ExecutionDomainEvent>(QUEUE_EVENT, async (jobs) => {
+    await boss.work<QueuedExecutionEvent>(QUEUE_EVENT, async (jobs) => {
       for (const job of jobs) {
-        await handlers.onEvent(job.data);
+        await handlers.onEvent(hydrateEventFromQueue(job.data));
       }
     });
 
@@ -153,6 +317,14 @@ export default class PgBossJobQueue implements IJobQueue, OnModuleDestroy {
       this.boss = undefined;
       this.startPromise = undefined;
     }
+  }
+
+  private async requireBoss(): Promise<PgBoss> {
+    const boss = await this.ensureStarted();
+    if (!boss) {
+      throw new ExecutionQueueNotConfiguredError();
+    }
+    return boss;
   }
 
   private async ensureStarted(): Promise<PgBoss | undefined> {

@@ -7,7 +7,7 @@ The Execution Manager (ExecMS) is the DTaaS microservice responsible for running
 - **Three isolated PostgreSQL databases** (`execms_executions`, `execms_credentials`, `execms_providers`) managed via `pg-boss` worker queues and transactional outbox publishing (`SKIP LOCKED`).
 - **Credentials & secrets registry** backed by OpenBao (AppRole authentication, KV v2) or an in-memory store (`storeKind: memory` for testing). Plaintext secrets are never stored in PostgreSQL, execution snapshots, REST responses, or logs; containers receive runtime connections exclusively via a `0600` tmpfs file (`/run/dt-runtime/connections.json`).
 - **Compute-provider registry & placement** supporting platform-configured YAML providers and user-registered Docker (`http`, `https` mTLS, `tcp`) and GitLab CI providers.
-- **0.1-alpha DT configuration interpreter** accepting YAML or JSON DT documents with staged assets (`git` and `inline`), linked data, external services, physical twins, resource limits, and lifecycle commands (`execute`, `save`, `terminate`).
+- **`v1alpha1` DT configuration interpreter** accepting a multi-document YAML stream or a JSON array of part documents (`manifest`, `asset`, `infrastructure`, `external-service`, `physical-twin`) with staged assets (`git` and `inline`), linked data, external services, physical twins, resource limits, and lifecycle commands (`execute`, `save`, `terminate`).
 - **OIDC JWT bearer authentication** (`jose` against configurable JWKS URI / issuer / audience, or `mode: dev`) and owner-only authorization policies.
 - **Outbound MQTT 3.1.1 status publisher** emitting secret-free execution lifecycle events to `<topicPrefix>/personal/<ownerId>/executions/<executionId>` (`QoS 1`, `retain: false`).
 
@@ -21,7 +21,7 @@ docker compose -f poc/compose.poc.yml up -d --build --wait
 curl http://127.0.0.1:18088/execution-manager/health/ready
 ```
 
-Canonical `0.1-alpha` DT configuration examples are available in [`examples/dt-configs/`](./examples/dt-configs/).
+Canonical `v1alpha1` DT configuration examples are available in [`examples/dt-configs/`](./examples/dt-configs/).
 
 ## Configuration
 
@@ -34,7 +34,7 @@ Settings load in precedence order: built-in defaults, a YAML config file (`-c` /
 | Auth | `EXECUTION_MANAGER_AUTH_MODE` (`oidc` \| `dev`), `EXECUTION_MANAGER_AUTH_ISSUER_URL`, `EXECUTION_MANAGER_AUTH_JWKS_URI`, `EXECUTION_MANAGER_AUTH_AUDIENCE`, `EXECUTION_MANAGER_AUTH_DEV_SUB` |
 | Credentials | `EXECUTION_MANAGER_CREDENTIALS_STORE_KIND` (`openbao` \| `memory`), `EXECUTION_MANAGER_CREDENTIALS_FILE`, `EXECUTION_MANAGER_OPENBAO_{URL,MOUNT_PATH,ROLE_ID,SECRET_ID,SECRET_ID_FILE,TOKEN}` |
 | Providers | `EXECUTION_MANAGER_PROVIDERS_FILE`, `EXECUTION_MANAGER_PROVIDERS_DELETE_MARKER_TTL_SEC` |
-| Executions | `EXECUTION_MANAGER_EXECUTIONS_{START_DEADLINE_SEC,OBSERVE_INTERVAL_SEC,OBSERVE_TIMEOUT_SEC,ABORT_GRACE_SEC,TICKER_INTERVAL_MS}` |
+| Executions | `EXECUTION_MANAGER_EXECUTIONS_{START_DEADLINE_SEC,OBSERVE_INTERVAL_SEC,OBSERVE_TIMEOUT_SEC,ABORT_GRACE_SEC,SWEEP_INTERVAL_MS}` |
 | Assets | `EXECUTION_MANAGER_ASSETS_{MAX_FILES,MAX_TOTAL_BYTES,GIT_TIMEOUT_MS}` |
 | MQTT | `EXECUTION_MANAGER_MQTT_{ENABLED,URL,USERNAME,PASSWORD,PASSWORD_FILE,TOPIC_PREFIX}` |
 

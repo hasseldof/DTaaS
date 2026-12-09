@@ -4,6 +4,7 @@ import {
   OpenBaoSecretStore,
   SecretPayloadInvalidError,
   SecretStoreUnavailableError,
+  SecretWriteConflictError,
 } from '../../../src/credentials/index.js';
 
 describe('OpenBaoSecretStore', () => {
@@ -171,5 +172,102 @@ describe('OpenBaoSecretStore', () => {
     await expect(store.read('any', 'token')).rejects.toBeInstanceOf(
       SecretStoreUnavailableError,
     );
+  });
+
+  it('maps rate limiting (429) and unreadable response bodies to SecretStoreUnavailableError', async () => {
+    let status = 429;
+    const url = await startFakeOpenBao((method, path) =>
+      method === 'GET' && path.includes('/metadata/')
+        ? { status: 200, json: { data: { current_version: 1 } } }
+        : { status },
+    );
+    const store = new OpenBaoSecretStore({
+      url,
+      mountPath: 'secret',
+      token: 'dev-root',
+      timeoutMs: 2000,
+    });
+    const appRoleStore = new OpenBaoSecretStore({
+      url,
+      mountPath: 'secret',
+      roleId: 'role',
+      secretId: 'secret-id',
+      timeoutMs: 2000,
+    });
+    const payload = { kind: 'token' as const, token: 'T' };
+
+    await expect(store.read('any', 'token')).rejects.toBeInstanceOf(
+      SecretStoreUnavailableError,
+    );
+    await expect(
+      store.rotateManaged('em/managed/c1', payload),
+    ).rejects.toBeInstanceOf(SecretStoreUnavailableError);
+
+    status = 200;
+    await expect(store.read('any', 'token')).rejects.toBeInstanceOf(
+      SecretStoreUnavailableError,
+    );
+    await expect(
+      store.rotateManaged('em/managed/c1', payload),
+    ).rejects.toBeInstanceOf(SecretStoreUnavailableError);
+    await expect(appRoleStore.read('any', 'token')).rejects.toBeInstanceOf(
+      SecretStoreUnavailableError,
+    );
+  });
+
+  it('rotates with check-and-set so a purge before the write is a conflict, not a recreated secret', async () => {
+    let kv: { version: number } | null = { version: 3 };
+    let purgeAfterVersionRead = false;
+    const casSent: unknown[] = [];
+    const url = await startFakeOpenBao((method, path, _headers, rawBody) => {
+      if (method === 'GET' && path === '/v1/secret/metadata/em/managed/c1') {
+        if (!kv) return { status: 404 };
+        const json = { data: { current_version: kv.version } };
+        if (purgeAfterVersionRead) kv = null;
+        return { status: 200, json };
+      }
+      if (method === 'POST' && path === '/v1/secret/data/em/managed/c1') {
+        const { options } = JSON.parse(rawBody) as {
+          options?: { cas?: number };
+        };
+        casSent.push(options?.cas);
+        const current = kv?.version ?? 0;
+        if (options?.cas !== undefined && options.cas !== current) {
+          return {
+            status: 400,
+            json: {
+              errors: [
+                'check-and-set parameter did not match the current version',
+              ],
+            },
+          };
+        }
+        kv = { version: current + 1 };
+        return { status: 200, json: { data: { version: kv.version } } };
+      }
+      return { status: 404 };
+    });
+    const store = new OpenBaoSecretStore({
+      url,
+      mountPath: 'secret',
+      token: 'dev-root',
+      timeoutMs: 2000,
+    });
+    const payload = { kind: 'token' as const, token: 'T2' };
+
+    await expect(
+      store.rotateManaged('em/managed/c1', payload),
+    ).resolves.toEqual({ version: 4 });
+    expect(casSent).toEqual([3]);
+
+    purgeAfterVersionRead = true;
+    await expect(
+      store.rotateManaged('em/managed/c1', payload),
+    ).rejects.toBeInstanceOf(SecretWriteConflictError);
+    await expect(
+      store.rotateManaged('em/managed/c1', payload),
+    ).rejects.toBeInstanceOf(SecretWriteConflictError);
+    expect(kv).toBeNull();
+    expect(casSent).toEqual([3, 4]);
   });
 });

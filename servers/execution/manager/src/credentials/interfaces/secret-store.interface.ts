@@ -15,6 +15,7 @@ export interface ISecretStore {
     credentialId: string,
     payload: SecretPayload,
   ): Promise<ManagedWriteResult>;
+  // Rejects with SecretWriteConflictError when the secret was deleted or replaced concurrently.
   rotateManaged?(
     secretRef: string,
     payload: SecretPayload,

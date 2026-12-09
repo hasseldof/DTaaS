@@ -204,7 +204,7 @@ export function createIntegrationConfig(
       observeIntervalSec: 1,
       observeTimeoutSec: overrides.observeTimeoutSec ?? 10,
       abortGraceSec: 10,
-      tickerIntervalMs: 500,
+      sweepIntervalMs: 500,
       dockerDefaultStopTimeoutSec: 5,
       actionHeartbeatSec: overrides.actionHeartbeatSec ?? 10,
       gitlabClockSkewSec: 30,

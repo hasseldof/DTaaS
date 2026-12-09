@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { hasUrlCredentials } from '../../common/utils/url-credentials.js';
 import type { SectionEnvMap } from '../config.parsers.js';
 
 const TOPIC_SEGMENT_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -9,11 +10,6 @@ export function isValidTopicPrefix(prefix: string): boolean {
     segments.length > 0 &&
     segments.every((segment) => TOPIC_SEGMENT_REGEX.test(segment))
   );
-}
-
-function hasUrlCredentials(rawUrl: string): boolean {
-  const parsed = new URL(rawUrl);
-  return parsed.username !== '' || parsed.password !== '';
 }
 
 export const mqttConfigSchema = z

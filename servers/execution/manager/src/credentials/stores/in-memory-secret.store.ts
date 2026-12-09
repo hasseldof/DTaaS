@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import {
   SecretPayloadInvalidError,
   SecretStoreUnavailableError,
+  SecretWriteConflictError,
 } from '../credentials.errors.js';
 import type {
   ManagedWriteResult,
@@ -105,7 +106,10 @@ export default class InMemorySecretStore implements ISecretStore {
       throw new SecretStoreUnavailableError();
     }
     const existing = this.entries.get(secretRef);
-    const nextVersion = (existing?.version ?? 0) + 1;
+    if (!existing) {
+      throw new SecretWriteConflictError('Credential secret no longer exists');
+    }
+    const nextVersion = existing.version + 1;
     this.entries.set(secretRef, { payload, version: nextVersion });
     return { version: nextVersion };
   }

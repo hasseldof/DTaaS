@@ -50,9 +50,9 @@ describe('MqttEventPublisher', () => {
           reason: 'out_of_memory',
           detail: 'OOMKilled',
           exitCode: 137,
-          at: '2026-12-04T08:59:59.000Z',
+          at: new Date('2026-12-04T08:59:59.000Z'),
         },
-        occurredAt: '2026-12-04T08:59:59.000Z',
+        occurredAt: new Date('2026-12-04T08:59:59.000Z'),
       },
       {
         eventId: 'evt-2',
@@ -66,10 +66,10 @@ describe('MqttEventPublisher', () => {
           status: 'succeeded',
           exitCode: 0,
           failureReason: null,
-          startedAt: '2026-12-04T08:58:00.000Z',
-          finishedAt: '2026-12-04T08:58:05.000Z',
+          startedAt: new Date('2026-12-04T08:58:00.000Z'),
+          finishedAt: new Date('2026-12-04T08:58:05.000Z'),
         },
-        occurredAt: '2026-12-04T08:58:05.000Z',
+        occurredAt: new Date('2026-12-04T08:58:05.000Z'),
       },
       {
         eventId: 'evt-3',
@@ -80,11 +80,11 @@ describe('MqttEventPublisher', () => {
         status: 'running',
         reachability: {
           isReachable: false,
-          lastObservedAt: '2026-12-04T08:50:00.000Z',
-          unreachableSince: '2026-12-04T08:59:00.000Z',
-          lastAttemptAt: '2026-12-04T08:59:00.000Z',
+          lastObservedAt: new Date('2026-12-04T08:50:00.000Z'),
+          unreachableSince: new Date('2026-12-04T08:59:00.000Z'),
+          lastAttemptAt: new Date('2026-12-04T08:59:00.000Z'),
         },
-        occurredAt: '2026-12-04T08:59:00.000Z',
+        occurredAt: new Date('2026-12-04T08:59:00.000Z'),
       },
     ];
 
@@ -132,7 +132,7 @@ describe('MqttEventPublisher', () => {
       status: 'running',
       previousStatus: 'starting',
       outcome: null,
-      occurredAt: '2026-12-04T11:58:00.000Z',
+      occurredAt: new Date('2026-12-04T11:58:00.000Z'),
     });
 
     // Non-conforming OIDC sub is skipped gracefully without crashing
@@ -145,7 +145,7 @@ describe('MqttEventPublisher', () => {
       status: 'running',
       previousStatus: 'starting',
       outcome: null,
-      occurredAt: '2026-12-04T11:59:50.000Z',
+      occurredAt: new Date('2026-12-04T11:59:50.000Z'),
     });
     expect(published).toHaveLength(0);
 
@@ -160,7 +160,7 @@ describe('MqttEventPublisher', () => {
         status: 'running',
         previousStatus: 'starting',
         outcome: null,
-        occurredAt: '2026-12-04T11:59:55.000Z',
+        occurredAt: new Date('2026-12-04T11:59:55.000Z'),
       }),
     ).rejects.toThrow('MQTT broker is not connected');
   });

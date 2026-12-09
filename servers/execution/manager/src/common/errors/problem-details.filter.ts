@@ -7,6 +7,13 @@ import {
   Logger,
 } from '@nestjs/common';
 import { AppError, type ValidationIssue } from './app.error.js';
+import {
+  DomainValidationError,
+  EntityConflictError,
+  EntityForbiddenError,
+  EntityNotFoundError,
+  TransientInfrastructureError,
+} from './domain.error.js';
 
 export interface ProblemDetailsBody {
   readonly type: string;
@@ -39,14 +46,6 @@ const STATUS_CODES_MAP: Record<number, { code: string; title: string }> = {
   501: { code: 'not_implemented', title: 'Not Implemented' },
   503: { code: 'service_unavailable', title: 'Service Unavailable' },
 };
-
-function isPgLockTimeoutError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as { code?: unknown }).code === '55P03'
-  );
-}
 
 function isConfigValidationError(error: unknown): error is ConfigErrorLike {
   if (!(error instanceof Error)) return false;
@@ -120,12 +119,44 @@ export default class ProblemDetailsFilter implements ExceptionFilter {
         ...(exception.issues.length ? { issues: exception.issues } : {}),
       };
     }
-    if (isPgLockTimeoutError(exception)) {
+    if (exception instanceof EntityNotFoundError) {
+      return {
+        type: 'urn:dtaas:error:not_found',
+        title: 'Not Found',
+        status: HttpStatus.NOT_FOUND,
+        detail: exception.message,
+      };
+    }
+    if (exception instanceof EntityForbiddenError) {
+      return {
+        type: 'urn:dtaas:error:forbidden',
+        title: 'Forbidden',
+        status: HttpStatus.FORBIDDEN,
+        detail: exception.message,
+      };
+    }
+    if (exception instanceof EntityConflictError) {
+      return {
+        type: 'urn:dtaas:error:conflict',
+        title: 'Conflict',
+        status: HttpStatus.CONFLICT,
+        detail: exception.message,
+      };
+    }
+    if (exception instanceof DomainValidationError) {
+      return {
+        type: 'urn:dtaas:error:bad_request',
+        title: 'Bad Request',
+        status: HttpStatus.BAD_REQUEST,
+        detail: exception.message,
+      };
+    }
+    if (exception instanceof TransientInfrastructureError) {
       return {
         type: 'urn:dtaas:error:service_unavailable',
         title: 'Service Unavailable',
         status: HttpStatus.SERVICE_UNAVAILABLE,
-        detail: 'Execution lock timed out; please retry shortly',
+        detail: exception.message,
       };
     }
     if (exception instanceof HttpException) {

@@ -1,9 +1,17 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import type { Pool } from 'pg';
 import type { OwnerType, ReadScopeFilter } from '../../auth/index.js';
-import { AppError } from '../../common/errors/app.error.js';
+import {
+  ComputeProviderAlreadyExistsError,
+  ComputeProviderNotFoundError,
+} from '../provider-registry.errors.js';
 import { generateUuidV7 } from '../../common/utils/uuidv7.js';
 import { PROVIDERS_PG_POOL } from '../../database/database.tokens.js';
+import {
+  isPgUniqueViolation,
+  requirePgPool,
+  runInPgTransaction,
+} from '../../database/pg-transaction.js';
 import type {
   IComputeProviderRepository,
   InsertComputeProviderInput,
@@ -17,7 +25,7 @@ import type {
 import {
   type ComputeProviderRow,
   mapComputeProviderRow,
-} from './pg-compute-provider.mappers.js';
+} from './pg-compute-provider.mapper.js';
 
 const PROVIDER_COLUMNS = `
   compute_provider_id, name, display_name, owner_type, owner_id,
@@ -26,14 +34,6 @@ const PROVIDER_COLUMNS = `
   status, deleting_at, created_at, updated_at
 `;
 
-function isUniqueViolation(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as { code?: unknown }).code === '23505'
-  );
-}
-
 @Injectable()
 export default class PgComputeProviderRepository implements IComputeProviderRepository {
   constructor(
@@ -41,13 +41,7 @@ export default class PgComputeProviderRepository implements IComputeProviderRepo
   ) {}
 
   private requirePool(): Pool {
-    if (!this.pool) {
-      throw new AppError(
-        'service_unavailable',
-        'Providers database pool is not configured',
-      );
-    }
-    return this.pool;
+    return requirePgPool(this.pool, 'Providers');
   }
 
   async findById(id: string): Promise<ComputeProviderRecord | undefined> {
@@ -160,11 +154,8 @@ export default class PgComputeProviderRepository implements IComputeProviderRepo
       );
       return mapComputeProviderRow(res.rows[0]);
     } catch (error: unknown) {
-      if (isUniqueViolation(error)) {
-        throw new AppError(
-          'conflict',
-          `Compute provider "${entry.name}" already exists in this scope`,
-        );
+      if (isPgUniqueViolation(error)) {
+        throw new ComputeProviderAlreadyExistsError(entry.name);
       }
       throw error;
     }
@@ -175,9 +166,7 @@ export default class PgComputeProviderRepository implements IComputeProviderRepo
     now: Date,
     protectedIds: readonly string[] = [],
   ): Promise<void> {
-    const client = await this.requirePool().connect();
-    try {
-      await client.query('BEGIN');
+    await runInPgTransaction(this.requirePool(), async (client) => {
       for (const entry of entries) {
         const existing = await client.query<{ compute_provider_id: string }>(
           `
@@ -267,13 +256,7 @@ export default class PgComputeProviderRepository implements IComputeProviderRepo
         `,
         [activeNames, protectedIds],
       );
-      await client.query('COMMIT');
-    } catch (error: unknown) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async update(
@@ -281,45 +264,51 @@ export default class PgComputeProviderRepository implements IComputeProviderRepo
     patch: ComputeProviderPatch,
     updatedAt: Date,
   ): Promise<ComputeProviderRecord> {
-    const current = await this.findById(id);
-    if (!current) {
-      throw new AppError('not_found', 'Compute provider was not found');
-    }
-    const res = await this.requirePool().query<ComputeProviderRow>(
-      `
-      UPDATE compute_provider
-      SET display_name = $2,
-          os = $3,
-          arch = $4,
-          is_continuous_supported = $5,
-          max_job_duration_sec = $6,
-          priority = $7,
-          capabilities = $8,
-          config = $9,
-          credential_metadata_id = $10,
-          status = $11,
-          updated_at = $12
-      WHERE compute_provider_id = $1
-      RETURNING ${PROVIDER_COLUMNS}
-      `,
-      [
-        id,
-        patch.displayName ?? current.displayName,
-        patch.os ?? current.os,
-        patch.arch ?? current.arch,
-        patch.isContinuousSupported ?? current.isContinuousSupported,
-        patch.maxJobDurationSec ?? current.maxJobDurationSec,
-        patch.priority ?? current.priority,
-        JSON.stringify(patch.capabilities ?? current.capabilities),
-        JSON.stringify(patch.config ?? current.config),
-        patch.credentialMetadataId === undefined
-          ? current.credentialMetadataId
-          : patch.credentialMetadataId,
-        patch.status ?? current.status,
-        updatedAt,
-      ],
-    );
-    return mapComputeProviderRow(res.rows[0]);
+    return runInPgTransaction(this.requirePool(), async (client) => {
+      const currentRes = await client.query<ComputeProviderRow>(
+        `SELECT ${PROVIDER_COLUMNS} FROM compute_provider WHERE compute_provider_id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (!currentRes.rows[0]) {
+        throw new ComputeProviderNotFoundError();
+      }
+      const current = mapComputeProviderRow(currentRes.rows[0]);
+      const res = await client.query<ComputeProviderRow>(
+        `
+        UPDATE compute_provider
+        SET display_name = $2,
+            os = $3,
+            arch = $4,
+            is_continuous_supported = $5,
+            max_job_duration_sec = $6,
+            priority = $7,
+            capabilities = $8,
+            config = $9,
+            credential_metadata_id = $10,
+            status = $11,
+            updated_at = $12
+        WHERE compute_provider_id = $1
+        RETURNING ${PROVIDER_COLUMNS}
+        `,
+        [
+          id,
+          patch.displayName ?? current.displayName,
+          patch.os ?? current.os,
+          patch.arch ?? current.arch,
+          patch.isContinuousSupported ?? current.isContinuousSupported,
+          patch.maxJobDurationSec ?? current.maxJobDurationSec,
+          patch.priority ?? current.priority,
+          JSON.stringify(patch.capabilities ?? current.capabilities),
+          JSON.stringify(patch.config ?? current.config),
+          patch.credentialMetadataId === undefined
+            ? current.credentialMetadataId
+            : patch.credentialMetadataId,
+          patch.status ?? current.status,
+          updatedAt,
+        ],
+      );
+      return mapComputeProviderRow(res.rows[0]);
+    });
   }
 
   async markDeleting(id: string, ttlSec: number): Promise<Date | null> {

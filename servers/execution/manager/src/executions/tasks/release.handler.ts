@@ -1,5 +1,4 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { CONFIG_SERVICE, type IConfig } from '../../config/config.interface.js';
 import {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   type IComputeProviderAdapterRegistry,
@@ -17,12 +16,7 @@ export default class ReleaseHandler implements IActionHandler {
   constructor(
     @Inject(COMPUTE_PROVIDER_ADAPTER_REGISTRY)
     private readonly adapterRegistry: IComputeProviderAdapterRegistry,
-    @Inject(CONFIG_SERVICE) private readonly config: IConfig,
   ) {}
-
-  timeoutSec(): number {
-    return this.config.getExecutions().observeTimeoutSec + 15;
-  }
 
   bindingKeys(): readonly string[] {
     return ['compute_provider'];

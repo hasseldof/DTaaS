@@ -9,11 +9,16 @@ import { CONFIG_SERVICE } from '../../src/config/config.interface.js';
 import ConfigService from '../../src/config/config.service.js';
 import {
   CREDENTIAL_PURGE_QUEUE,
-  CREDENTIAL_REPOSITORY,
+  CREDENTIAL_READ_REPOSITORY,
+  CREDENTIAL_UNIT_OF_WORK,
+  EXECUTION_GRANT_READ_REPOSITORY,
   InMemorySecretStore,
   SECRET_STORE,
 } from '../../src/credentials/index.js';
-import { EXECUTION_REPOSITORY } from '../../src/executions/index.js';
+import {
+  EXECUTION_READ_REPOSITORY,
+  EXECUTION_UNIT_OF_WORK,
+} from '../../src/executions/index.js';
 import {
   DATABASE_HEALTH_CHECKER,
   type IDatabaseHealthChecker,
@@ -21,8 +26,13 @@ import {
 import { configureExecutionManagerApp } from '../../src/main.js';
 import { COMPUTE_PROVIDER_REPOSITORY } from '../../src/provider-registry/index.js';
 import InMemoryComputeProviderRepository from '../support/in-memory-compute-provider.repository.js';
-import InMemoryCredentialRepository from '../support/in-memory-credential.repository.js';
-import InMemoryExecutionRepository from '../support/in-memory-execution.repository.js';
+import InMemoryCredentialRepository, {
+  InMemoryCredentialUnitOfWork,
+  InMemoryExecutionGrantRepository,
+} from '../support/in-memory-credential.repository.js';
+import InMemoryExecutionRepository, {
+  InMemoryExecutionUnitOfWork,
+} from '../support/in-memory-execution.repository.js';
 import InMemoryCredentialPurgeQueue from '../support/in-memory-credential-purge.queue.js';
 
 describe('Credentials & Compute Providers (e2e)', () => {
@@ -66,7 +76,16 @@ describe('Credentials & Compute Providers (e2e)', () => {
 
     const config = new ConfigService();
     credRepo = new InMemoryCredentialRepository();
+    const grantRepo = new InMemoryExecutionGrantRepository();
+    const purgeQueue = new InMemoryCredentialPurgeQueue();
+    const credUow = new InMemoryCredentialUnitOfWork(
+      credRepo,
+      grantRepo,
+      purgeQueue,
+    );
     provRepo = new InMemoryComputeProviderRepository();
+    const execRepo = new InMemoryExecutionRepository();
+    const execUow = new InMemoryExecutionUnitOfWork(execRepo);
     const fakeDbHealth: IDatabaseHealthChecker = {
       checkAll: async () => ({
         executions: true,
@@ -86,16 +105,22 @@ describe('Credentials & Compute Providers (e2e)', () => {
       .useValue(fakeDbHealth)
       .overrideProvider(OIDC_KEY_SET)
       .useValue(keySet)
-      .overrideProvider(CREDENTIAL_REPOSITORY)
+      .overrideProvider(CREDENTIAL_READ_REPOSITORY)
       .useValue(credRepo)
+      .overrideProvider(EXECUTION_GRANT_READ_REPOSITORY)
+      .useValue(grantRepo)
+      .overrideProvider(CREDENTIAL_UNIT_OF_WORK)
+      .useValue(credUow)
       .overrideProvider(CREDENTIAL_PURGE_QUEUE)
-      .useValue(new InMemoryCredentialPurgeQueue())
+      .useValue(purgeQueue)
       .overrideProvider(SECRET_STORE)
       .useValue(new InMemorySecretStore())
       .overrideProvider(COMPUTE_PROVIDER_REPOSITORY)
       .useValue(provRepo)
-      .overrideProvider(EXECUTION_REPOSITORY)
-      .useValue(new InMemoryExecutionRepository())
+      .overrideProvider(EXECUTION_READ_REPOSITORY)
+      .useValue(execRepo)
+      .overrideProvider(EXECUTION_UNIT_OF_WORK)
+      .useValue(execUow)
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -193,5 +218,22 @@ describe('Credentials & Compute Providers (e2e)', () => {
       .set('Authorization', `Bearer ${aliceJwt}`)
       .expect(200);
     expect(deletedCred.body.purgeState).toBe('queued');
+  });
+
+  it('rejects a provider URL with embedded credentials as 400 Problem Details without echoing it', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/execution-manager/me/compute-providers')
+      .set('Authorization', `Bearer ${aliceJwt}`)
+      .send({
+        name: 'alice-docker-userinfo',
+        providerKind: 'docker',
+        config: { url: 'https://ops:E2E-URL-SECRET@docker.example.org:2376' },
+      })
+      .expect(400);
+
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.type).toBe('urn:dtaas:error:bad_request');
+    expect(res.body.detail).toContain('embedded credentials');
+    expect(JSON.stringify(res.body)).not.toContain('E2E-URL-SECRET');
   });
 });

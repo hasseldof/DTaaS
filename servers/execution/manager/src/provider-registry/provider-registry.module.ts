@@ -5,7 +5,10 @@ import ExecutionsPersistenceModule from '../executions/executions-persistence.mo
 import ComputeProvidersController from './compute-providers.controller.js';
 import ComputeProvidersService from './compute-providers.service.js';
 import ProviderRegistryPersistenceModule from './provider-registry-persistence.module.js';
-import { COMPUTE_PROVIDER_REGISTRY } from './provider-registry.tokens.js';
+import {
+  COMPUTE_PROVIDER_CONFIG_SYNC,
+  COMPUTE_PROVIDER_REGISTRY,
+} from './provider-registry.tokens.js';
 
 @Module({
   imports: [
@@ -21,11 +24,11 @@ import { COMPUTE_PROVIDER_REGISTRY } from './provider-registry.tokens.js';
       provide: COMPUTE_PROVIDER_REGISTRY,
       useExisting: ComputeProvidersService,
     },
+    {
+      provide: COMPUTE_PROVIDER_CONFIG_SYNC,
+      useExisting: ComputeProvidersService,
+    },
   ],
-  exports: [
-    ProviderRegistryPersistenceModule,
-    COMPUTE_PROVIDER_REGISTRY,
-    ComputeProvidersService,
-  ],
+  exports: [COMPUTE_PROVIDER_REGISTRY, COMPUTE_PROVIDER_CONFIG_SYNC],
 })
 export default class ProviderRegistryModule {}

@@ -18,6 +18,6 @@ import { EXECUTION_EVENT_PUBLISHER, MQTT_BROKER } from './mqtt.tokens.js';
     },
     MqttLifecycleService,
   ],
-  exports: [MQTT_BROKER, EXECUTION_EVENT_PUBLISHER],
+  exports: [EXECUTION_EVENT_PUBLISHER],
 })
 export default class MqttModule {}

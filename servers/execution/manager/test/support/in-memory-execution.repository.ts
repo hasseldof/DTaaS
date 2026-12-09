@@ -1,39 +1,51 @@
 import type { ReadScopeFilter } from '../../src/auth/index.js';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
 import {
+  type ApplyDecisionResult,
   type ClaimedAction,
-  type Decision,
+  createDefaultObservation,
   deriveReleaseState,
   type DueObservation,
-  type ExecutionActionKind,
   type ExecutionActionRecord,
-  type ExecutionDetailsDto,
+  type ExecutionDetails,
   type ExecutionMeta,
   type ExecutionObservationRecord,
   type ExecutionOutputEntry,
   type ExecutionRecord,
   type ExecutionResourceRecord,
-  type ExecutionSummaryDto,
+  type ExecutionSnapshot,
   type ExecutionView,
+  findUnconfirmedScriptHandles,
   type FinishActionInput,
-  type IExecutionFactRecorder,
-  type IExecutionRepository,
-  type IExecutionTx,
+  type FinishActionResult,
+  type IExecutionOutbox,
+  type IExecutionReadRepository,
+  type IExecutionTransaction,
+  type IExecutionUnitOfWork,
   type InsertExecutionInput,
-  type ObservationSnapshot,
+  type ObservationContext,
   type OutputQueryOptions,
+  type ReconciliationPlan,
   type SaveObservationInput,
   type SaveObservationResult,
+  type ScheduledActionSpec,
   type StartActionClaim,
-  toExecutionDetailsDto,
-  toExecutionSummaryDto,
 } from '../../src/executions/index.js';
-import type { IJobQueue } from '../../src/executions/index.js';
-import type { ExecutionDomainEvent } from '../../src/mqtt/index.js';
+import type { IExecutionAggregateTx } from '../../src/executions/interfaces/execution-unit-of-work.interface.js';
 import type { ResourceKind } from '../../src/provider-adapters/index.js';
+import type InMemoryJobQueue from './in-memory-job.queue.js';
+
+interface ExecutionStoreSnapshot {
+  readonly executions: Map<string, ExecutionRecord>;
+  readonly actions: Map<string, ExecutionActionRecord>;
+  readonly resources: Map<string, ExecutionResourceRecord>;
+  readonly observations: Map<string, ExecutionObservationRecord>;
+  readonly outputs: ExecutionOutputEntry[];
+  readonly nextOutputId: number;
+}
 
 export default class InMemoryExecutionRepository
-  implements IExecutionRepository, IExecutionFactRecorder
+  implements IExecutionReadRepository, IExecutionAggregateTx
 {
   private nowMs = Date.parse('2026-12-04T12:00:00.000Z');
   private executions = new Map<string, ExecutionRecord>();
@@ -42,7 +54,6 @@ export default class InMemoryExecutionRepository
   private observations = new Map<string, ExecutionObservationRecord>();
   private outputs: ExecutionOutputEntry[] = [];
   private nextOutputId = 1;
-  private jobQueue?: IJobQueue;
 
   setNow(date: Date | number): void {
     this.nowMs = typeof date === 'number' ? date : date.getTime();
@@ -53,8 +64,32 @@ export default class InMemoryExecutionRepository
     return new Date(this.nowMs);
   }
 
-  setJobQueue(jobQueue: IJobQueue): void {
-    this.jobQueue = jobQueue;
+  snapshot(): ExecutionStoreSnapshot {
+    return {
+      executions: new Map(
+        [...this.executions.entries()].map(([k, v]) => [k, { ...v }]),
+      ),
+      actions: new Map(
+        [...this.actions.entries()].map(([k, v]) => [k, { ...v }]),
+      ),
+      resources: new Map(
+        [...this.resources.entries()].map(([k, v]) => [k, { ...v }]),
+      ),
+      observations: new Map(
+        [...this.observations.entries()].map(([k, v]) => [k, { ...v }]),
+      ),
+      outputs: [...this.outputs],
+      nextOutputId: this.nextOutputId,
+    };
+  }
+
+  restore(snap: ExecutionStoreSnapshot): void {
+    this.executions = snap.executions;
+    this.actions = snap.actions;
+    this.resources = snap.resources;
+    this.observations = snap.observations;
+    this.outputs = snap.outputs;
+    this.nextOutputId = snap.nextOutputId;
   }
 
   getExecution(id: string): ExecutionRecord | undefined {
@@ -77,18 +112,7 @@ export default class InMemoryExecutionRepository
       .sort((a, b) => a.allocatedAt.getTime() - b.allocatedAt.getTime());
   }
 
-  async withTransaction<T>(fn: (tx: IExecutionTx) => Promise<T>): Promise<T> {
-    const fakeTx: IExecutionTx = {
-      query: async () => ({ rows: [], rowCount: 0 }),
-      executeSql: async () => ({ rows: [] }),
-    };
-    return fn(fakeTx);
-  }
-
-  async insertExecutionStarting(
-    _tx: IExecutionTx,
-    input: InsertExecutionInput,
-  ): Promise<ExecutionRecord> {
+  async createStarting(input: InsertExecutionInput): Promise<ExecutionRecord> {
     const now = new Date(this.nowMs);
     const record: ExecutionRecord = {
       id: input.id,
@@ -116,30 +140,11 @@ export default class InMemoryExecutionRepository
       updatedAt: now,
     };
     this.executions.set(record.id, record);
-    this.observations.set(record.id, {
-      executionId: record.id,
-      observeAt: null,
-      lastAttemptAt: null,
-      isReachable: true,
-      unreachableSince: null,
-      failureReason: null,
-      lastObservedAt: null,
-      observedStatus: null,
-      executeStartedAt: null,
-      exitCode: null,
-      endReason: null,
-      platformDetail: null,
-      activeLifecycleScriptHandles: [],
-      logCursor: null,
-    });
+    this.observations.set(record.id, createDefaultObservation(record.id));
     return record;
   }
 
-  async activateStartingExecution(
-    tx: IExecutionTx,
-    executionId: string,
-    startingEvent?: ExecutionDomainEvent,
-  ): Promise<ExecutionRecord> {
+  async activateStarting(executionId: string): Promise<ExecutionRecord> {
     const current = this.executions.get(executionId)!;
     const now = new Date(this.nowMs);
     const updated: ExecutionRecord = {
@@ -148,9 +153,6 @@ export default class InMemoryExecutionRepository
       updatedAt: now,
     };
     this.executions.set(executionId, updated);
-    if (startingEvent && this.jobQueue) {
-      await this.jobQueue.enqueueEvent(tx, startingEvent);
-    }
     return updated;
   }
 
@@ -169,41 +171,37 @@ export default class InMemoryExecutionRepository
   async findDetails(
     id: string,
     outputOpts: OutputQueryOptions = {},
-  ): Promise<ExecutionDetailsDto | undefined> {
-    const ex = this.executions.get(id);
-    if (!ex) return undefined;
+  ): Promise<ExecutionDetails | undefined> {
+    const execution = this.executions.get(id);
+    if (!execution) return undefined;
     const afterId = outputOpts.afterId ?? 0;
     const limit = outputOpts.limit ?? 500;
     const output = this.outputs
       .filter((o) => o.executionId === id && o.id > afterId)
       .slice(0, limit);
-    return toExecutionDetailsDto(
-      ex,
-      this.getResources(id),
-      this.getActions(id),
-      this.observations.get(id)!,
+    return {
+      execution,
+      resources: this.getResources(id),
+      actionRuns: this.getActions(id),
+      observation: this.observations.get(id)!,
       output,
-    );
+    };
   }
 
-  async list(filter: ReadScopeFilter): Promise<ExecutionSummaryDto[]> {
+  async list(filter: ReadScopeFilter): Promise<ExecutionSnapshot[]> {
     return [...this.executions.values()]
       .filter((e) => e.ownerType === 'user' && e.ownerId === filter.userId)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .map((ex) =>
-        toExecutionSummaryDto(
-          ex,
-          this.getResources(ex.id),
-          this.getActions(ex.id),
-          this.observations.get(ex.id)!,
-        ),
-      );
+      .map((execution) => ({
+        execution,
+        resources: this.getResources(execution.id),
+        actionRuns: this.getActions(execution.id),
+        observation: this.observations.get(execution.id)!,
+      }));
   }
 
-  async lockView(
-    _tx: IExecutionTx,
+  async loadForCommand(
     executionId: string,
-    _mode: 'for_update' | 'skip_locked',
   ): Promise<ExecutionView | undefined> {
     const execution = this.executions.get(executionId);
     if (!execution) return undefined;
@@ -216,20 +214,22 @@ export default class InMemoryExecutionRepository
     };
   }
 
+  async tryLoadForReconciliation(
+    executionId: string,
+  ): Promise<ExecutionView | undefined> {
+    return this.loadForCommand(executionId);
+  }
+
   async applyDecision(
-    tx: IExecutionTx,
     view: ExecutionView,
-    decision: Decision,
-    resolveActionJobId: (
-      actionId: string,
-      kind: ExecutionActionKind,
-    ) => Promise<string | null>,
-  ): Promise<void> {
+    plan: ReconciliationPlan,
+    scheduledAction: ScheduledActionSpec | null,
+  ): Promise<ApplyDecisionResult> {
     const now = new Date(this.nowMs);
     const id = view.execution.id;
+    const updatedSaveActions: ExecutionActionRecord[] = [];
 
-    const effectiveStatus = decision.status ?? view.execution.status;
-    for (const actionId of decision.abortActionIds) {
+    for (const actionId of plan.abortActionIds) {
       const a = this.actions.get(actionId);
       if (a && a.status === 'pending') {
         const updated: ExecutionActionRecord = {
@@ -238,30 +238,12 @@ export default class InMemoryExecutionRepository
           finishedAt: a.finishedAt ?? now,
         };
         this.actions.set(actionId, updated);
-        if (updated.kind === 'save' && this.jobQueue) {
-          await this.jobQueue.enqueueEvent(tx, {
-            eventId: generateUuidV7(now.getTime()),
-            eventType: 'execution.save_updated',
-            executionId: view.execution.id,
-            ownerId: view.execution.ownerId,
-            dtId: view.execution.dtId,
-            status: effectiveStatus,
-            save: {
-              actionId: updated.id,
-              status: updated.status,
-              exitCode: updated.exitCode,
-              failureReason: updated.failureReason,
-              startedAt: updated.startedAt
-                ? updated.startedAt.toISOString()
-                : null,
-              finishedAt: (updated.finishedAt ?? now).toISOString(),
-            },
-            occurredAt: (updated.finishedAt ?? now).toISOString(),
-          });
+        if (updated.kind === 'save') {
+          updatedSaveActions.push(updated);
         }
       }
     }
-    for (const actionId of decision.markAbortRequestedActionIds) {
+    for (const actionId of plan.markAbortRequestedActionIds) {
       const a = this.actions.get(actionId);
       if (a && a.status === 'running') {
         this.actions.set(actionId, {
@@ -270,7 +252,16 @@ export default class InMemoryExecutionRepository
         });
       }
     }
-    for (const actionId of decision.interruptActionIds) {
+    for (const actionId of plan.cancelActionIds) {
+      const a = this.actions.get(actionId);
+      if (a) {
+        this.actions.set(actionId, {
+          ...a,
+          cancelledAt: a.cancelledAt ?? now,
+        });
+      }
+    }
+    for (const actionId of plan.interruptActionIds) {
       const a = this.actions.get(actionId);
       if (a && a.status === 'running') {
         const updated: ExecutionActionRecord = {
@@ -279,42 +270,23 @@ export default class InMemoryExecutionRepository
           finishedAt: a.finishedAt ?? now,
         };
         this.actions.set(actionId, updated);
-        if (updated.kind === 'save' && this.jobQueue) {
-          await this.jobQueue.enqueueEvent(tx, {
-            eventId: generateUuidV7(now.getTime()),
-            eventType: 'execution.save_updated',
-            executionId: view.execution.id,
-            ownerId: view.execution.ownerId,
-            dtId: view.execution.dtId,
-            status: effectiveStatus,
-            save: {
-              actionId: updated.id,
-              status: updated.status,
-              exitCode: updated.exitCode,
-              failureReason: updated.failureReason,
-              startedAt: updated.startedAt
-                ? updated.startedAt.toISOString()
-                : null,
-              finishedAt: (updated.finishedAt ?? now).toISOString(),
-            },
-            occurredAt: (updated.finishedAt ?? now).toISOString(),
-          });
+        if (updated.kind === 'save') {
+          updatedSaveActions.push(updated);
         }
       }
     }
-    if (decision.abandonRelease) {
+    if (plan.abandonRelease) {
       for (const r of this.resources.values()) {
         if (r.executionId === id && !r.releasedAt && !r.abandonedAt) {
           this.resources.set(r.id, { ...r, abandonedAt: now });
         }
       }
     }
-    if (decision.newAction) {
+    if (scheduledAction) {
       const act: ExecutionActionRecord = {
-        id: decision.newAction.id,
+        id: scheduledAction.id,
         executionId: id,
-        kind: decision.newAction.kind,
-        jobId: null,
+        kind: scheduledAction.kind,
         status: 'pending',
         resultPhase: null,
         platformHandle: null,
@@ -322,76 +294,48 @@ export default class InMemoryExecutionRepository
         exitCode: null,
         failureReason: null,
         failureDetail: null,
-        createdAt: decision.newAction.createdAt,
+        createdAt: scheduledAction.createdAt,
         abortRequestedAt: null,
         cancelledAt: null,
         startedAt: null,
         finishedAt: null,
       };
       this.actions.set(act.id, act);
-      const jobId = await resolveActionJobId(act.id, act.kind);
-      if (jobId) {
-        this.actions.set(act.id, { ...act, jobId });
-      }
     }
-    if (decision.observeAt !== undefined) {
+    if (plan.observeAt !== undefined) {
       const obs = this.observations.get(id)!;
-      this.observations.set(id, { ...obs, observeAt: decision.observeAt });
+      this.observations.set(id, { ...obs, observeAt: plan.observeAt });
     }
 
     const cur = this.executions.get(id)!;
     this.executions.set(id, {
       ...cur,
-      status: decision.status ?? cur.status,
-      startedRunningAt: decision.startedRunningAt ?? cur.startedRunningAt,
+      status: plan.status ?? cur.status,
+      startedRunningAt: plan.startedRunningAt ?? cur.startedRunningAt,
       terminateRequestedAt:
-        decision.terminateRequestedAt ?? cur.terminateRequestedAt,
-      stopReason: decision.stopCause?.reason ?? cur.stopReason,
+        plan.terminateRequestedAt ?? cur.terminateRequestedAt,
+      stopReason: plan.stopCause?.reason ?? cur.stopReason,
       stopDetail:
-        decision.stopCause !== undefined
-          ? decision.stopCause.detail
-          : cur.stopDetail,
-      outcomeReason: decision.outcome
-        ? String(decision.outcome.reason)
+        plan.stopCause !== undefined ? plan.stopCause.detail : cur.stopDetail,
+      outcomeReason: plan.outcome
+        ? String(plan.outcome.reason)
         : cur.outcomeReason,
       outcomeDetail:
-        decision.outcome !== undefined
-          ? decision.outcome.detail
-          : cur.outcomeDetail,
+        plan.outcome !== undefined ? plan.outcome.detail : cur.outcomeDetail,
       exitCode:
-        decision.outcome !== undefined
-          ? decision.outcome.exitCode
-          : cur.exitCode,
-      outcomeAt: decision.outcome?.at ?? cur.outcomeAt,
-      releaseAbandonedAt: decision.abandonRelease
+        plan.outcome !== undefined ? plan.outcome.exitCode : cur.exitCode,
+      outcomeAt: plan.outcome?.at ?? cur.outcomeAt,
+      releaseAbandonedAt: plan.abandonRelease
         ? (cur.releaseAbandonedAt ?? now)
         : cur.releaseAbandonedAt,
-      grantRevokeEnqueuedAt: decision.enqueueGrantRevoke
+      grantRevokeEnqueuedAt: plan.enqueueGrantRevoke
         ? (cur.grantRevokeEnqueuedAt ?? now)
         : cur.grantRevokeEnqueuedAt,
-      nextPassAt:
-        decision.nextPassAt !== undefined ? decision.nextPassAt : null,
+      nextPassAt: plan.nextPassAt !== undefined ? plan.nextPassAt : null,
       updatedAt: now,
     });
 
-    if (this.jobQueue) {
-      for (const evt of decision.events) {
-        await this.jobQueue.enqueueEvent(tx, evt);
-      }
-      if (decision.enqueueGrantRevoke) {
-        await this.jobQueue.enqueueGrantRevoke(tx, id);
-      }
-    }
-  }
-
-  async markCancelledAt(actionId: string): Promise<void> {
-    const a = this.actions.get(actionId);
-    if (a) {
-      this.actions.set(actionId, {
-        ...a,
-        cancelledAt: a.cancelledAt ?? new Date(this.nowMs),
-      });
-    }
+    return { updatedSaveActions };
   }
 
   async markDue(executionId: string): Promise<void> {
@@ -414,7 +358,7 @@ export default class InMemoryExecutionRepository
       .map((e) => e.id);
   }
 
-  async takeDueObservations(limit: number): Promise<DueObservation[]> {
+  async claimDueObservations(limit: number): Promise<DueObservation[]> {
     const due: DueObservation[] = [];
     for (const obs of this.observations.values()) {
       if (obs.observeAt && obs.observeAt.getTime() <= this.nowMs) {
@@ -428,17 +372,6 @@ export default class InMemoryExecutionRepository
           if (due.length >= limit) break;
         }
       }
-    }
-    if (this.jobQueue) {
-      await this.withTransaction(async (tx) => {
-        for (const item of due) {
-          await this.jobQueue!.enqueueObservation(
-            tx,
-            item.executionId,
-            item.computeProviderId,
-          );
-        }
-      });
     }
     return due;
   }
@@ -468,40 +401,20 @@ export default class InMemoryExecutionRepository
     return this.executions.has(executionId);
   }
 
-  // ---- FactRecorder ----
-
-  async getObservationContext(executionId: string): Promise<
-    | {
-        readonly startTs: Date;
-        readonly snapshot: ObservationSnapshot;
-      }
-    | undefined
-  > {
+  async getObservationContext(
+    executionId: string,
+  ): Promise<ObservationContext | undefined> {
     const execution = this.executions.get(executionId);
     if (!execution) return undefined;
     const obs = this.observations.get(executionId)!;
     const runs = this.getActions(executionId);
-    const lastObsAt = obs.lastObservedAt?.getTime() ?? -1;
-    const unconfirmed = runs
-      .filter(
-        (a) =>
-          (a.kind === 'save' || a.kind === 'terminate') &&
-          a.platformHandle &&
-          ['timed_out', 'interrupted', 'aborted', 'unreachable'].includes(
-            a.status,
-          ) &&
-          lastObsAt <= (a.finishedAt?.getTime() ?? 0),
-      )
-      .map((a) => a.platformHandle as string);
     return {
       startTs: new Date(this.nowMs),
       snapshot: {
         execution,
         resources: this.getResources(executionId),
         observation: obs,
-        unconfirmedScriptHandles: [
-          ...new Set([...obs.activeLifecycleScriptHandles, ...unconfirmed]),
-        ],
+        unconfirmedScriptHandles: findUnconfirmedScriptHandles(runs, obs),
       },
     };
   }
@@ -519,31 +432,11 @@ export default class InMemoryExecutionRepository
     };
     this.actions.set(actionId, claimedAction);
     const execution = this.executions.get(action.executionId)!;
-    if (claimedAction.kind === 'save' && this.jobQueue) {
-      await this.withTransaction((tx) =>
-        this.jobQueue!.enqueueEvent(tx, {
-          eventId: generateUuidV7(now.getTime()),
-          eventType: 'execution.save_updated',
-          executionId: execution.id,
-          ownerId: execution.ownerId,
-          dtId: execution.dtId,
-          status: execution.status,
-          save: {
-            actionId: claimedAction.id,
-            status: 'running',
-            exitCode: null,
-            failureReason: null,
-            startedAt: now.toISOString(),
-            finishedAt: null,
-          },
-          occurredAt: now.toISOString(),
-        }),
-      );
-    }
     const provRuns = this.getActions(execution.id).filter(
       (a) => a.kind === 'provision',
     );
     const claimed: ClaimedAction = {
+      claimed: true,
       action: claimedAction,
       execution,
       resources: this.getResources(execution.id),
@@ -551,10 +444,7 @@ export default class InMemoryExecutionRepository
       firstAttemptAt: provRuns[0]?.createdAt ?? execution.createdAt,
       priorProvisionSucceeded: provRuns.some((p) => p.status === 'succeeded'),
     };
-    return {
-      claimed: true,
-      ...claimed,
-    };
+    return claimed;
   }
 
   async isAbortRequested(actionId: string): Promise<boolean> {
@@ -672,29 +562,6 @@ export default class InMemoryExecutionRepository
       }
     }
     this.executions.set(execution.id, { ...execution, nextPassAt: now });
-    if (flipped && this.jobQueue) {
-      await this.withTransaction((tx) =>
-        this.jobQueue!.enqueueEvent(tx, {
-          eventId: generateUuidV7(now.getTime()),
-          eventType: 'execution.reachability_changed',
-          executionId: execution.id,
-          ownerId: execution.ownerId,
-          dtId: execution.dtId,
-          status: execution.status,
-          reachability: {
-            isReachable: nextObs.isReachable,
-            lastObservedAt: nextObs.lastObservedAt
-              ? nextObs.lastObservedAt.toISOString()
-              : null,
-            unreachableSince: nextObs.unreachableSince
-              ? nextObs.unreachableSince.toISOString()
-              : null,
-            lastAttemptAt: now.toISOString(),
-          },
-          occurredAt: now.toISOString(),
-        }),
-      );
-    }
     return {
       accepted: true,
       reachabilityFlippedTo: flipped ? input.isReachable : undefined,
@@ -703,9 +570,13 @@ export default class InMemoryExecutionRepository
     };
   }
 
-  async finishAction(input: FinishActionInput): Promise<void> {
+  async finishAction(
+    input: FinishActionInput,
+  ): Promise<FinishActionResult | undefined> {
     const a = this.actions.get(input.actionId);
-    if (!a || (a.status !== 'pending' && a.status !== 'running')) return;
+    if (!a || (a.status !== 'pending' && a.status !== 'running')) {
+      return undefined;
+    }
     const now = new Date(this.nowMs);
     const updated: ExecutionActionRecord = {
       ...a,
@@ -737,37 +608,52 @@ export default class InMemoryExecutionRepository
     }
     const ex = this.executions.get(updated.executionId)!;
     this.executions.set(ex.id, { ...ex, nextPassAt: now });
-    if (updated.kind === 'save' && this.jobQueue) {
-      await this.withTransaction((tx) =>
-        this.jobQueue!.enqueueEvent(tx, {
-          eventId: generateUuidV7(now.getTime()),
-          eventType: 'execution.save_updated',
-          executionId: ex.id,
-          ownerId: ex.ownerId,
-          dtId: ex.dtId,
-          status: ex.status,
-          save: {
-            actionId: updated.id,
-            status: updated.status,
-            exitCode: updated.exitCode,
-            failureReason: updated.failureReason,
-            startedAt: updated.startedAt
-              ? updated.startedAt.toISOString()
-              : null,
-            finishedAt: now.toISOString(),
-          },
-          occurredAt: now.toISOString(),
-        }),
-      );
-    }
+    return { execution: ex, action: updated };
   }
 
-  async interruptAction(actionId: string): Promise<void> {
-    await this.finishAction({
+  async interruptAction(
+    actionId: string,
+  ): Promise<FinishActionResult | undefined> {
+    return this.finishAction({
       actionId,
       status: 'interrupted',
       failureReason: 'interrupted',
       failureDetail: 'Worker interrupted before completing action',
     });
+  }
+}
+
+const NOOP_TEST_OUTBOX: IExecutionOutbox = {
+  enqueueAction: async () => undefined,
+  enqueueObservation: async () => undefined,
+  cancelAction: async () => undefined,
+  enqueueEvent: async () => undefined,
+  enqueueGrantRevoke: async () => undefined,
+};
+
+export class InMemoryExecutionUnitOfWork implements IExecutionUnitOfWork {
+  constructor(
+    private readonly repo: InMemoryExecutionRepository,
+    private readonly outbox?: InMemoryJobQueue | IExecutionOutbox,
+  ) {}
+
+  async run<T>(work: (tx: IExecutionTransaction) => Promise<T>): Promise<T> {
+    const storeSnap = this.repo.snapshot();
+    const outboxSnap =
+      this.outbox && 'snapshot' in this.outbox
+        ? this.outbox.snapshot()
+        : undefined;
+    try {
+      return await work({
+        executions: this.repo,
+        outbox: this.outbox ?? NOOP_TEST_OUTBOX,
+      });
+    } catch (error: unknown) {
+      this.repo.restore(storeSnap);
+      if (outboxSnap && this.outbox && 'restore' in this.outbox) {
+        this.outbox.restore(outboxSnap);
+      }
+      throw error;
+    }
   }
 }

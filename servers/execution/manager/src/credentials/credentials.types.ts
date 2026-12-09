@@ -64,6 +64,24 @@ export interface StoredCredentialMetadata extends CredentialMetadata {
   readonly purgedAt: string | null;
 }
 
+export function toPublicCredentialMetadata(
+  stored: StoredCredentialMetadata,
+): CredentialMetadata {
+  return {
+    id: stored.id,
+    name: stored.name,
+    ownerType: stored.ownerType,
+    ownerId: stored.ownerId,
+    domain: stored.domain,
+    payloadKind: stored.payloadKind,
+    host: stored.host,
+    secretVersion: stored.secretVersion,
+    managedBy: stored.managedBy,
+    createdAt: stored.createdAt,
+    rotatedAt: stored.rotatedAt,
+  };
+}
+
 export interface ExecutionGrantBindingRecord {
   readonly executionId: string;
   readonly bindingKey: string;

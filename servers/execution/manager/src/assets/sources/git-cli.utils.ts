@@ -1,12 +1,17 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AppError, describeError } from '../../common/errors/app.error.js';
+import { hasUrlCredentials } from '../../common/utils/url-credentials.js';
 import type { SecretPayload } from '../../credentials/index.js';
+import { AssetSourceUnavailableError } from '../assets.errors.js';
 
 const execFileAsync = promisify(execFile);
 
 const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const FULL_SHA_REGEX = /^[0-9a-f]{40}$/i;
+const GIT_HTTP_STATUS_REGEX = /returned error: (\d{3})/i;
+const GIT_TRANSIENT_FAILURE_REGEX =
+  /could not resolve|failed to connect to|timed out after|rate limited by|rpc failed; curl|recv failure|send failure|early eof|remote end hung up/i;
 
 export type GitExecFn = (
   args: readonly string[],
@@ -38,6 +43,12 @@ export function assertHttpsGitUrl(rawUrl: string): void {
     throw new AppError(
       'bad_request',
       `Git asset URI must use https:// (got "${parsed.protocol}")`,
+    );
+  }
+  if (hasUrlCredentials(rawUrl)) {
+    throw new AppError(
+      'bad_request',
+      'Git asset URI must not contain embedded credentials; use credentialRef',
     );
   }
 }
@@ -112,6 +123,20 @@ export function scrubGitSecrets(
     scrubbed = scrubbed.split(credential.password).join('[REDACTED]');
   }
   return scrubbed;
+}
+
+// Git reports failures only as stderr text, so the curl and Git messages for network and server outages are matched.
+function isTransientGitFailure(
+  error: unknown,
+  externalSignal?: AbortSignal,
+): boolean {
+  if ((error as { name?: unknown } | null)?.name === 'AbortError') {
+    return !externalSignal?.aborted;
+  }
+  const message = describeError(error);
+  const httpStatus = GIT_HTTP_STATUS_REGEX.exec(message)?.[1];
+  if (httpStatus) return httpStatus === '429' || httpStatus.startsWith('5');
+  return GIT_TRANSIENT_FAILURE_REGEX.test(message);
 }
 
 export function createDefaultGitExec(timeoutMs: number): GitExecFn {
@@ -234,9 +259,10 @@ export async function checkoutGitRepo(
   } catch (error: unknown) {
     if (error instanceof AppError) throw error;
     const reason = scrubGitSecrets(describeError(error), options.credential);
-    throw new AppError(
-      'bad_request',
-      `Failed to clone git asset "${repoUrl}": ${reason}`,
-    );
+    const message = `Failed to clone git asset "${repoUrl}": ${reason}`;
+    if (isTransientGitFailure(error, options.signal)) {
+      throw new AssetSourceUnavailableError(message);
+    }
+    throw new AppError('bad_request', message);
   }
 }

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from '@jest/globals';
 import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { UnauthorizedException } from '@nestjs/common';
 import {
   createLocalJWKSet,
@@ -9,6 +10,7 @@ import {
   type JSONWebKeySet,
 } from 'jose';
 import DefaultOidcClaimMapper from '../../../src/auth/default-oidc-claim.mapper.js';
+import { IdentityProviderUnavailableError } from '../../../src/auth/index.js';
 import OidcTokenVerifier from '../../../src/auth/oidc-token.verifier.js';
 import type { IConfig } from '../../../src/config/config.interface.js';
 import type { AuthSettings } from '../../../src/config/config.types.js';
@@ -300,6 +302,85 @@ describe('OidcTokenVerifier', () => {
     await expect(verifier.verifyBearerToken('a.b.c')).rejects.toBeInstanceOf(
       UnauthorizedException,
     );
+  });
+
+  it('maps OIDC discovery and JWKS outages to IdentityProviderUnavailableError and keeps an unknown signing key as 401', async () => {
+    const keys = await generateKeyPair('RS256');
+    const jwk = {
+      ...(await exportJWK(keys.publicKey)),
+      kid: 'k-1',
+      alg: 'RS256',
+    };
+    let discoveryStatus = 503;
+    let jwksStatus = 503;
+    let baseUrl = '';
+    const srv = createServer((req, res) => {
+      const isJwks = req.url === '/jwks';
+      res.statusCode = isJwks ? jwksStatus : discoveryStatus;
+      if (res.statusCode !== 200) {
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify(
+          isJwks
+            ? { keys: [jwk] }
+            : { issuer: baseUrl, jwks_uri: `${baseUrl}/jwks` },
+        ),
+      );
+    });
+    const closed = createServer();
+    for (const server of [srv, closed]) {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+    }
+    servers.push(srv);
+    baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const closedUrl = `http://127.0.0.1:${(closed.address() as AddressInfo).port}`;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+
+    const sign = (kid: string) =>
+      new SignJWT({})
+        .setProtectedHeader({ alg: 'RS256', kid })
+        .setIssuer(baseUrl)
+        .setAudience('execution-manager')
+        .setSubject('bob-id')
+        .setExpirationTime('5m')
+        .sign(keys.privateKey);
+    const jwt = await sign('k-1');
+    const verifierFor = (overrides: Partial<AuthSettings>) =>
+      new OidcTokenVerifier(
+        stubAuthConfig(overrides),
+        new DefaultOidcClaimMapper(),
+      );
+
+    const verifier = verifierFor({ issuerUrl: baseUrl });
+    await expect(verifier.verifyBearerToken(jwt)).rejects.toBeInstanceOf(
+      IdentityProviderUnavailableError,
+    );
+    discoveryStatus = 200;
+    await expect(verifier.verifyBearerToken(jwt)).rejects.toBeInstanceOf(
+      IdentityProviderUnavailableError,
+    );
+    jwksStatus = 200;
+    await expect(
+      verifier.verifyBearerToken(await sign('unknown-kid')),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(verifier.verifyBearerToken(jwt)).resolves.toEqual({
+      sub: 'bob-id',
+    });
+
+    await expect(
+      verifierFor({ issuerUrl: closedUrl }).verifyBearerToken(jwt),
+    ).rejects.toBeInstanceOf(IdentityProviderUnavailableError);
+    await expect(
+      verifierFor({
+        issuerUrl: baseUrl,
+        jwksUri: `${closedUrl}/jwks`,
+      }).verifyBearerToken(jwt),
+    ).rejects.toBeInstanceOf(IdentityProviderUnavailableError);
   });
 
   it('refuses dev mode when NODE_ENV=production and resolves dev:<sub > in dev', async () => {

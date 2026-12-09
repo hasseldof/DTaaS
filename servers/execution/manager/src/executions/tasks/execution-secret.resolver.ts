@@ -1,9 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { describeError } from '../../common/errors/app.error.js';
+import { describeError } from '../../common/errors/domain.error.js';
 import {
-  CREDENTIAL_BROKER,
   CredentialUnavailableError,
-  type ICredentialBroker,
+  EXECUTION_GRANT_SERVICE,
+  type IExecutionGrantService,
   type ResolvedSecrets,
   SecretStoreUnavailableError,
 } from '../../credentials/index.js';
@@ -20,8 +20,8 @@ export type SecretResolutionResult =
 @Injectable()
 export default class ExecutionSecretResolver {
   constructor(
-    @Inject(CREDENTIAL_BROKER)
-    private readonly credentialBroker: ICredentialBroker,
+    @Inject(EXECUTION_GRANT_SERVICE)
+    private readonly executionGrantService: IExecutionGrantService,
   ) {}
 
   async resolve(
@@ -29,7 +29,7 @@ export default class ExecutionSecretResolver {
     bindingKeys: readonly string[],
   ): Promise<SecretResolutionResult> {
     try {
-      const secrets = await this.credentialBroker.resolveForExecution(
+      const secrets = await this.executionGrantService.resolveForExecution(
         executionId,
         bindingKeys,
       );

@@ -2,10 +2,9 @@ import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import type { Pool } from 'pg';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
 import type { NormalizedDtConfig } from '../../src/dt-configuration/index.js';
-import {
-  PgBossJobQueue,
-  PgExecutionRepository,
-} from '../../src/executions/index.js';
+import { buildStatusChangedEvent } from '../../src/executions/index.js';
+import PgBossJobQueue from '../../src/executions/queue/pg-boss-job.queue.js';
+import PgExecutionUnitOfWork from '../../src/executions/repositories/pg-execution.uow.js';
 import {
   createIntegrationConfig,
   createIsolatedTestDatabase,
@@ -50,12 +49,12 @@ function sampleConfig(): NormalizedDtConfig {
 }
 
 describeLive(
-  'PostgreSQL executions repository & pg-boss live integration',
+  'PostgreSQL executions UoW, repositories & pg-boss live integration',
   () => {
     const execDb = 'int_execms_executions';
     let execPool: Pool;
     let jobQueue: PgBossJobQueue;
-    let repo: PgExecutionRepository;
+    let uow: PgExecutionUnitOfWork;
 
     beforeAll(async () => {
       execPool = await createIsolatedTestDatabase(execDb, 'executions');
@@ -65,7 +64,7 @@ describeLive(
         observeTimeoutSec: 15,
       });
       jobQueue = new PgBossJobQueue(config);
-      repo = new PgExecutionRepository(execPool, jobQueue);
+      uow = new PgExecutionUnitOfWork(jobQueue, execPool);
     });
 
     afterAll(async () => {
@@ -77,8 +76,8 @@ describeLive(
       const providerId = generateUuidV7();
       const executionId = generateUuidV7();
 
-      await repo.withTransaction((tx) =>
-        repo.insertExecutionStarting(tx, {
+      await uow.run(({ executions }) =>
+        executions.createStarting({
           id: executionId,
           dtId: 'pg-int-dt',
           dtVersion: '1.0.0',
@@ -156,76 +155,76 @@ describeLive(
         onGrantRevoke: async () => {},
       });
 
-      await repo.withTransaction((tx) =>
-        repo.activateStartingExecution(tx, executionId, {
-          eventId: generateUuidV7(),
-          eventType: 'execution.status_changed',
-          executionId,
-          ownerId: 'alice',
-          dtId: 'pg-int-dt',
-          status: 'starting',
-          previousStatus: null,
-          outcome: null,
-          occurredAt: new Date().toISOString(),
-        }),
-      );
+      await uow.run(async ({ executions, outbox }) => {
+        const rec = await executions.activateStarting(executionId);
+        const now = new Date();
+        await outbox.enqueueEvent(
+          buildStatusChangedEvent({
+            eventId: generateUuidV7(now.getTime()),
+            execution: rec,
+            previousStatus: null,
+            nextStatus: 'starting',
+            occurredAt: now,
+            outcome: null,
+          }),
+        );
+      });
 
       await eventPromise;
       expect(receivedEvents).toContain('execution.status_changed:starting');
 
       const actionId = generateUuidV7();
-      let enqueuedJobId: string | null = null;
-      await repo.withTransaction(async (tx) => {
-        const view = await repo.lockView(tx, executionId, 'for_update');
+      await uow.run(async ({ executions, outbox }) => {
+        const view = await executions.loadForCommand(executionId);
         expect(view?.execution.id).toBe(executionId);
 
-        await repo.applyDecision(
-          tx,
+        // Concurrent non-blocking tryLoadForReconciliation skips locked row via SKIP LOCKED
+        const concurrentView = await uow.run(({ executions: otherExecs }) =>
+          otherExecs.tryLoadForReconciliation(executionId),
+        );
+        expect(concurrentView).toBeUndefined();
+
+        await outbox.enqueueAction({
+          actionId,
+          executionId,
+          kind: 'provision',
+          computeProviderId: providerId,
+          timeoutSec: 90,
+        });
+        await executions.applyDecision(
           view!,
           {
             abortActionIds: [],
-            cancelJobIds: [],
+            cancelActionIds: [],
             interruptActionIds: [],
             markAbortRequestedActionIds: [],
             abandonRelease: false,
             enqueueGrantRevoke: false,
-            newAction: {
-              id: actionId,
-              kind: 'provision',
-              createdAt: new Date(),
-            },
-            events: [],
+            nextActionKind: 'provision',
+            statusTransitions: [],
           },
-          async (id, kind) => {
-            enqueuedJobId = await jobQueue.enqueueAction(
-              tx,
-              { actionId: id, executionId, kind },
-              providerId,
-              120,
-            );
-            return enqueuedJobId;
+          {
+            id: actionId,
+            kind: 'provision',
+            createdAt: new Date(),
           },
         );
       });
 
-      expect(enqueuedJobId).toBeTruthy();
       await startedActionPromise;
-      await jobQueue.cancelAction(enqueuedJobId!);
+      await uow.run(({ outbox }) => outbox.cancelAction(actionId));
       await cancelledPromise;
       expect(cancelledActionSignals).toContain(actionId);
 
-      await repo.withTransaction(async (tx) => {
-        await jobQueue.enqueueAction(
-          tx,
-          {
-            actionId: 'dead-letter-action',
-            executionId: generateUuidV7(),
-            kind: 'release',
-          },
-          providerId,
-          60,
-        );
-      });
+      await uow.run(({ outbox }) =>
+        outbox.enqueueAction({
+          actionId: 'dead-letter-action',
+          executionId: generateUuidV7(),
+          kind: 'release',
+          computeProviderId: providerId,
+          timeoutSec: 30,
+        }),
+      );
       await deadLetterPromise;
       expect(deadLetters.length).toBeGreaterThanOrEqual(1);
     });

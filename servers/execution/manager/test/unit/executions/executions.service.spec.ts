@@ -1,18 +1,18 @@
 import { describe, expect, it } from '@jest/globals';
 import { AccessPolicy, HttpAuthzMapper } from '../../../src/auth/index.js';
 import type { IConfig } from '../../../src/config/config.interface.js';
-import type { ICredentialBroker } from '../../../src/credentials/index.js';
+import type { IExecutionGrantService } from '../../../src/credentials/index.js';
 import { DtConfigurationInterpreter } from '../../../src/dt-configuration/index.js';
-import {
-  ExecutionReconciler,
-  ExecutionsService,
-} from '../../../src/executions/index.js';
-import type { IComputeProviderAdapterRegistry } from '../../../src/provider-adapters/index.js';
+import ExecutionReconciliationService from '../../../src/executions/execution-reconciliation.service.js';
+import { ExecutionsService } from '../../../src/executions/index.js';
+import type { IProviderCapabilitiesLookup } from '../../../src/provider-adapters/index.js';
 import type {
   ComputeProviderRecord,
   IComputeProviderRegistry,
 } from '../../../src/provider-registry/index.js';
-import InMemoryExecutionRepository from '../../support/in-memory-execution.repository.js';
+import InMemoryExecutionRepository, {
+  InMemoryExecutionUnitOfWork,
+} from '../../support/in-memory-execution.repository.js';
 import InMemoryJobQueue from '../../support/in-memory-job.queue.js';
 
 const VALID_YAML = `
@@ -77,12 +77,11 @@ describe('ExecutionsService (2-step Start Saga & anti-enumeration)', () => {
   function setup(isActiveResult = true) {
     const repo = new InMemoryExecutionRepository();
     const queue = new InMemoryJobQueue();
-    repo.setJobQueue(queue);
+    const uow = new InMemoryExecutionUnitOfWork(repo, queue);
     const grants = new Map<string, boolean>();
+    const clock = { now: () => new Date('2026-12-04T12:00:00.000Z') };
 
-    const broker: ICredentialBroker = {
-      validateComputeProviderCredential: async () => {},
-      resolveConfiguredCredentialId: async () => '',
+    const grantService: IExecutionGrantService = {
       createGrant: async (execId) => {
         grants.set(execId, true);
         return { executionId: execId, bindingKeys: [] };
@@ -99,23 +98,11 @@ describe('ExecutionsService (2-step Start Saga & anti-enumeration)', () => {
       isActive: async () => isActiveResult,
     };
 
-    const adapterRegistry: IComputeProviderAdapterRegistry = {
-      get: () => ({
-        kind: 'docker',
-        capabilities: {
-          supportsContinuous: true,
-          supportsLifecycleScripts: true,
-          supportsResourceLimits: true,
-        },
-        start: async () => ({ outcome: 'started', phase: 'running' }),
-        observe: async () => ({
-          isReachable: true,
-          observedStatus: 'running',
-          outputChunks: [],
-          activeLifecycleScriptHandles: [],
-        }),
-        stop: async () => ({ outcome: 'stopped' }),
-        release: async () => ({ outcome: 'released', releasedHandles: [] }),
+    const capabilitiesLookup: IProviderCapabilitiesLookup = {
+      getCapabilities: () => ({
+        supportsContinuous: true,
+        supportsLifecycleScripts: true,
+        supportsResourceLimits: true,
       }),
     };
 
@@ -125,28 +112,30 @@ describe('ExecutionsService (2-step Start Saga & anti-enumeration)', () => {
         observeIntervalSec: 5,
         observeTimeoutSec: 15,
         abortGraceSec: 30,
-        tickerIntervalMs: 2000,
+        sweepIntervalMs: 2000,
         dockerDefaultStopTimeoutSec: 15,
         actionHeartbeatSec: 15,
         gitlabClockSkewSec: 60,
       }),
     } as unknown as IConfig;
 
-    const reconciler = new ExecutionReconciler(
+    const reconciler = new ExecutionReconciliationService(
       repo,
-      queue,
-      adapterRegistry,
+      uow,
+      capabilitiesLookup,
       config,
+      clock,
     );
     const service = new ExecutionsService(
       repo,
+      uow,
       new DtConfigurationInterpreter(),
       providerRegistry,
-      broker,
+      grantService,
       new AccessPolicy(),
       new HttpAuthzMapper(),
       reconciler,
-      { now: () => new Date('2026-12-04T12:00:00.000Z') },
+      clock,
     );
 
     return { repo, queue, grants, service };

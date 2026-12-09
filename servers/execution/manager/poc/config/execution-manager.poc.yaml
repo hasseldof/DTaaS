@@ -38,7 +38,7 @@ executions:
   observeIntervalSec: 1
   observeTimeoutSec: 10
   abortGraceSec: 10
-  tickerIntervalMs: 500
+  sweepIntervalMs: 500
   dockerDefaultStopTimeoutSec: 5
   actionHeartbeatSec: 15
   gitlabClockSkewSec: 30

@@ -45,12 +45,14 @@ export {
 export type {
   IComputeProviderAdapter,
   IComputeProviderAdapterRegistry,
+  IProviderCapabilitiesLookup,
 } from './interfaces/compute-provider-adapter.interface.js';
 export { default as ProviderAdaptersModule } from './provider-adapters.module.js';
 export {
   COMPUTE_PROVIDER_ADAPTER_REGISTRY,
   DOCKER_CLIENT_FACTORY,
   GITLAB_CLIENT,
+  PROVIDER_CAPABILITIES_LOOKUP,
 } from './provider-adapters.tokens.js';
 export type {
   ObservationOutputChunk,

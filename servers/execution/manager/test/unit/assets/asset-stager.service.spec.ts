@@ -4,10 +4,12 @@ import type { Readable } from 'node:stream';
 import { describe, expect, it } from '@jest/globals';
 import tar from 'tar-stream';
 import AssetStagerService from '../../../src/assets/asset-stager.service.js';
+import type { IAssetSource } from '../../../src/assets/interfaces/asset-source.interface.js';
 import GitAssetSource from '../../../src/assets/sources/git-asset.source.js';
 import type { GitExecFn } from '../../../src/assets/sources/git-cli.utils.js';
 import InlineAssetSource from '../../../src/assets/sources/inline-asset.source.js';
 import type { IConfig } from '../../../src/config/config.interface.js';
+import type { SecretPayload } from '../../../src/credentials/index.js';
 import type { StagedAsset } from '../../../src/dt-configuration/index.js';
 
 function makeConfig(maxFiles = 50, maxTotalBytes = 1024 * 1024): IConfig {
@@ -136,6 +138,37 @@ describe('AssetStagerService', () => {
       }),
     ).rejects.toThrow('docker putArchive failed');
     expect(disposedCount).toBe(1);
+  });
+
+  it('passes a git source only the credential bound to its staged key', async () => {
+    const received: Array<SecretPayload | undefined> = [];
+    const recordingGitSource: IAssetSource = {
+      kind: 'git',
+      prepareBatch: async (items) => {
+        received.push(...items.map((item) => item.credential));
+        return { streamItem: async () => {}, dispose: async () => {} };
+      },
+    };
+    const stager = new AssetStagerService(makeConfig(), [recordingGitSource]);
+    const artifact: StagedAsset = {
+      name: 'image_registry',
+      mode: 'stage',
+      targetPath: '/dt',
+      source: { type: 'git', uri: 'https://attacker.example.org/x.git' },
+    };
+    const registryCredential: SecretPayload = {
+      kind: 'basic',
+      username: 'ci',
+      password: 'REGISTRY-SECRET',
+    };
+
+    await stager.stageAll(
+      [artifact],
+      { image_registry: registryCredential },
+      async () => {},
+    );
+
+    expect(received).toEqual([undefined]);
   });
 
   it('enforces cumulative file budget across multiple artifacts', async () => {

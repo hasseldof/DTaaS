@@ -17,11 +17,6 @@ import PgComputeProviderRepository from './repositories/pg-compute-provider.repo
       useExisting: ComputeProviderCredentialCheck,
     },
   ],
-  exports: [
-    PgComputeProviderRepository,
-    COMPUTE_PROVIDER_REPOSITORY,
-    ComputeProviderCredentialCheck,
-    COMPUTE_PROVIDER_CREDENTIAL_CHECK,
-  ],
+  exports: [COMPUTE_PROVIDER_REPOSITORY, COMPUTE_PROVIDER_CREDENTIAL_CHECK],
 })
 export default class ProviderRegistryPersistenceModule {}
