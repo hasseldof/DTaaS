@@ -2,25 +2,25 @@ Feature: Reliability, Supportability and Platform Constraints
 
   @NF14
   Scenario Outline: Recover persisted records, active monitoring and pending cleanup across restart
-    Given "alice" has registered credentials, a compute provider, one "completed" execution, one "running" execution of "at-continuous", and one "terminating" execution whose provider "<provider>" is temporarily unreachable
+    Given "alice" has registered credentials, a compute provider, one "completed" execution, one "running" execution of "<dt>", and one "terminating" execution whose provider "<provider>" is temporarily unreachable
     When the ExecMS restarts and provider connectivity is restored
     Then persisted credential references, compute providers and ended execution records remain intact
-    And "at-continuous" continues running with its original process start time (not restarted) and new output continues to be collected
+    And "<dt>" continues running with its original process start time (not restarted) and new output continues to be collected
     And the pending termination completes to status "terminated" with zero exclusive resources left
 
     @docker
     Examples:
-      | provider            |
-      | platform-docker-tls |
+      | provider            | dt            |
+      | platform-docker-tls | at-continuous |
 
     @gitlab
     Examples:
-      | provider  |
-      | gitlab-ci |
+      | provider        | dt             |
+      | gitlab-ci-relay | at-oneoff-long |
 
   @NF15
   Scenario Outline: Preserve active status during transient compute-provider unreachability
-    Given "alice" has a "running" execution of "at-continuous" on "<provider>"
+    Given "alice" has a "running" execution of "<dt>" on "<provider>"
     When connectivity between the ExecMS and "<provider>" is interrupted across multiple observation intervals
     Then the execution remains in status "running" and is not falsely marked ended
     When connectivity to "<provider>" is restored
@@ -28,13 +28,13 @@ Feature: Reliability, Supportability and Platform Constraints
 
     @docker
     Examples:
-      | provider            |
-      | platform-docker-tls |
+      | provider            | dt            |
+      | platform-docker-tls | at-continuous |
 
     @gitlab
     Examples:
-      | provider  |
-      | gitlab-ci |
+      | provider        | dt             |
+      | gitlab-ci-relay | at-oneoff-long |
 
   @NF16 @could @docker
   Scenario: Contain runaway resource consumption via compute resource limits

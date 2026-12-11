@@ -16,6 +16,11 @@ export const MQTT_TOPIC_PREFIX =
   process.env.ACCEPTANCE_MQTT_TOPIC_PREFIX ?? 'dtaas/execution-manager';
 export const STUBS_HTTP_URL =
   process.env.ACCEPTANCE_STUBS_URL ?? 'http://127.0.0.1:18090';
+// GitLab receives a running job's output about once a minute, and a cancel
+// took up to 100 s to end the job.
+export const GITLAB_SETTLE_TIMEOUT_MS = 120_000;
+export const GITLAB_OUTPUT_TIMEOUT_MS = 75_000;
+export const MQTT_NOTIFICATION_TIMEOUT_MS = 30_000;
 
 export const COMPOSE_FILE = path.resolve(
   process.cwd(),
@@ -30,6 +35,7 @@ export const RABBITMQ_CONTAINER = 'dtaas-execms-poc-rabbitmq-1';
 export const DOCKER_TLS_CONTAINER = 'dtaas-execms-poc-docker-remote-tls-1';
 export const OPENBAO_CONTAINER = 'dtaas-execms-poc-openbao-1';
 export const SOCKET_PROXY_CONTAINER = 'dtaas-execms-poc-docker-socket-proxy-1';
+export const TEST_STUBS_CONTAINER = 'dtaas-execms-poc-test-stubs-1';
 
 export interface StubEvent {
   readonly target: string;
@@ -52,6 +58,8 @@ export function runDocker(args: readonly string[]): string {
   return execFileSync('docker', [...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    // NF7 reads whole tables, which outgrow the 1 MiB default.
+    maxBuffer: 64 * 1024 * 1024,
   }).trim();
 }
 
@@ -143,6 +151,41 @@ export function listExecutionContainerIds(executionId: string): string[] {
     '-q',
   ]);
   return out ? out.split(/\r?\n/).filter(Boolean) : [];
+}
+
+export function listAllExecutionContainerIds(): string[] {
+  const out = runDocker([
+    'ps',
+    '-a',
+    '--filter',
+    'label=dtaas.execution-id',
+    '-q',
+  ]);
+  return out ? out.split(/\r?\n/).filter(Boolean) : [];
+}
+
+// The scenario timeouts assume the start deadline and Git timeout that
+// `stack-up.mjs --test-timeouts` sets, not its 300 s demo deadline.
+export function assertPocTestTimeouts(): void {
+  const env = runDocker([
+    'inspect',
+    '-f',
+    '{{range .Config.Env}}{{println .}}{{end}}',
+    EM_CONTAINER,
+  ]);
+  const expected = {
+    EXECUTION_MANAGER_EXECUTIONS_START_DEADLINE_SEC: '15',
+    EXECUTION_MANAGER_ASSETS_GIT_TIMEOUT_MS: '30000',
+  };
+  for (const [name, value] of Object.entries(expected)) {
+    const actual = env.match(new RegExp(`^${name}=(.*)$`, 'm'))?.[1];
+    if (actual !== value) {
+      throw new Error(
+        `${EM_CONTAINER} runs with ${name}=${actual ?? '(unset)'}, not ${value}. ` +
+          'Restart the stack with: node poc/scripts/stack-up.mjs --test-timeouts',
+      );
+    }
+  }
 }
 
 export function listExecutionNetworkIds(executionId: string): string[] {
@@ -383,7 +426,7 @@ export interface LiveGitLabEnv {
   readonly project: string;
   readonly token: string;
   readonly branch: string;
-  readonly runnerTag: string;
+  readonly runnerTag?: string;
 }
 
 export function requireLiveGitLabEnv(): LiveGitLabEnv {
@@ -395,11 +438,14 @@ export function requireLiveGitLabEnv(): LiveGitLabEnv {
       'Live @gitlab acceptance tests require ACCEPTANCE_GITLAB_URL, ACCEPTANCE_GITLAB_PROJECT, and ACCEPTANCE_GITLAB_TOKEN environment variables',
     );
   }
+  const rawRunnerTag = process.env.ACCEPTANCE_GITLAB_RUNNER_TAG;
+  const runnerTag =
+    rawRunnerTag === undefined ? 'docker' : rawRunnerTag.trim() || undefined;
   return {
     url,
     project,
     token,
     branch: process.env.ACCEPTANCE_GITLAB_BRANCH?.trim() || 'main',
-    runnerTag: process.env.ACCEPTANCE_GITLAB_RUNNER_TAG?.trim() || 'docker',
+    runnerTag,
   };
 }

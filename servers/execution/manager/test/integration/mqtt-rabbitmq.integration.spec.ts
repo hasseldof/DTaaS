@@ -3,17 +3,11 @@ import mqtt from 'mqtt';
 import { SystemClock } from '../../src/common/utils/clock.js';
 import { generateUuidV7 } from '../../src/common/utils/uuidv7.js';
 import { MqttBrokerAdapter, MqttEventPublisher } from '../../src/mqtt/index.js';
-import {
-  createIntegrationConfig,
-  LIVE_MQTT_URL,
-  RUN_LIVE,
-} from './support/live-env.js';
-
-const describeLive = RUN_LIVE ? describe : describe.skip;
+import { createIntegrationConfig, LIVE_MQTT_URL } from './support/live-env.js';
 
 jest.setTimeout(25_000);
 
-describeLive('RabbitMQ MQTT 3.1.1 live integration', () => {
+describe('RabbitMQ MQTT 3.1.1 live integration', () => {
   it('publishes all 3 secret-free canonical events with QoS 1 retain:false and recovers across disconnect/reconnect', async () => {
     const prefix = `dtaas/int_${Date.now()}`;
     const config = createIntegrationConfig({ topicPrefix: prefix });

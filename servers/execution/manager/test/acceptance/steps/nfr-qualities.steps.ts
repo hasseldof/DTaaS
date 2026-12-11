@@ -8,47 +8,76 @@ import {
   submitExecutionConfig,
 } from '../support/execution-helpers.js';
 import {
+  assertGitLabPipelineCanceled,
+  interruptGitLab,
+  runningGitLabJobIdentity,
+} from '../support/gitlab-relay.js';
+import {
   COMPOSE_NETWORK_CONTROL,
   COMPOSE_NETWORK_EDGE,
   connectContainerToNetwork,
   createTempDatabase,
   disconnectContainerFromNetwork,
   EM_CONTAINER,
+  GITLAB_OUTPUT_TIMEOUT_MS,
+  GITLAB_SETTLE_TIMEOUT_MS,
   inspectExecutionContainer,
   isSwapLimitEnabled,
   listExecutionContainerIds,
   listExecutionNetworkIds,
+  MQTT_NOTIFICATION_TIMEOUT_MS,
   RABBITMQ_CONTAINER,
   restartComposeService,
   runDocker,
+  TEST_STUBS_CONTAINER,
   waitForHealthReady,
 } from '../support/poc-infra.js';
 import type { AcceptanceWorld } from '../support/world.js';
 
+function disconnectProvider(world: AcceptanceWorld): void {
+  if (world.onGitLab) interruptGitLab(world);
+  else world.disconnectDockerTls();
+}
+
+function runningExecutionIdentity(
+  world: AcceptanceWorld,
+  id: string,
+): string | Promise<string> {
+  if (world.onGitLab) return runningGitLabJobIdentity(id);
+  const container = inspectExecutionContainer(id);
+  assert.ok(container.Running);
+  return container.StartedAt;
+}
+
 Given(
   '{string} has registered credentials, a compute provider, one {string} execution, one {string} execution of {string}, and one {string} execution whose provider {string} is temporarily unreachable',
+  { timeout: 130_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     completedStatus: string,
     runningStatus: string,
-    continuousDt: string,
+    dtName: string,
     terminatingStatus: string,
     providerLabel: string,
   ) {
     await setupStandardUserCredentials(this, username);
     const provider = await ensureProviderReady(this, username, providerLabel);
     this.selectedProviderName = provider;
+    const isGitLab = provider === 'gitlab-ci';
+    const runningProvider = isGitLab ? provider : 'platform-docker';
+    const runningTimeoutMs = isGitLab ? 40_000 : 30_000;
 
-    // 1. User compute provider
-    await this.createProvider(username, {
-      name: 'alice-nf14-prov',
-      providerKind: 'docker',
-      config: {
-        url: 'http://docker-socket-proxy:2375',
-        defaultUser: '1000:1000',
-      },
-    });
+    if (!isGitLab) {
+      await this.createProvider(username, {
+        name: 'alice-nf14-prov',
+        providerKind: 'docker',
+        config: {
+          url: 'http://docker-socket-proxy:2375',
+          defaultUser: '1000:1000',
+        },
+      });
+    }
 
     // 2. Completed execution
     const completedId = await submitExecutionConfig(
@@ -65,28 +94,26 @@ Given(
     );
     this.executionsByKey.set('nf14CompletedId', completedId);
 
-    // 3. Running continuous execution (on platform-docker, untouched by TLS disconnect)
-    const continuousId = await submitExecutionConfig(
+    const runningId = await submitExecutionConfig(
       this,
       username,
-      buildFixtureForProvider(this, continuousDt, 'platform-docker', {
+      buildFixtureForProvider(this, dtName, runningProvider, {
         withConnections: false,
       }),
     );
     await this.waitForExecution(
       username,
-      continuousId,
+      runningId,
       (d) => d.status === runningStatus,
+      runningTimeoutMs,
     );
-    this.executionsByKey.set('nf14ContinuousId', continuousId);
-    this.savedContainerStartedAt =
-      inspectExecutionContainer(continuousId).StartedAt;
+    this.executionsByKey.set('nf14RunningId', runningId);
+    this.savedExecutionStart = await runningExecutionIdentity(this, runningId);
 
-    // 4. Terminating execution on platform-docker-tls while docker-remote-tls is unreachable
     const termId = await submitExecutionConfig(
       this,
       username,
-      buildFixtureForProvider(this, 'at-continuous', provider, {
+      buildFixtureForProvider(this, dtName, provider, {
         withConnections: false,
       }),
     );
@@ -94,18 +121,18 @@ Given(
       username,
       termId,
       (d) => d.status === 'running',
+      runningTimeoutMs,
     );
-    this.disconnectDockerTls();
+    disconnectProvider(this);
     const termRes = await this.requestAs(
       username,
       'POST',
       `/executions/${termId}/terminate`,
     );
     assert.equal(termRes.status, 202);
-    assert.equal(
-      (termRes.json as ExecutionDetailsDto).status,
-      terminatingStatus,
-    );
+    const terminating = termRes.json as ExecutionDetailsDto;
+    assert.equal(terminating.status, terminatingStatus);
+    assert.equal(terminating.releaseState, 'pending');
     this.executionsByKey.set('nf14TerminatingId', termId);
   },
 );
@@ -115,6 +142,23 @@ When(
   async function (this: AcceptanceWorld) {
     restartComposeService('execution-manager');
     await waitForHealthReady(this.baseUrl, 30_000);
+    const termId = this.executionsByKey.get('nf14TerminatingId')!;
+    const termRes = await this.requestAs(
+      'alice',
+      'GET',
+      `/executions/${termId}`,
+    );
+    assert.equal(termRes.status, 200);
+    const terminating = termRes.json as ExecutionDetailsDto;
+    assert.equal(terminating.status, 'terminating');
+    assert.equal(terminating.releaseState, 'pending');
+    const runningId = this.executionsByKey.get('nf14RunningId')!;
+    const running = await this.waitForExecution(
+      'alice',
+      runningId,
+      (d) => d.status === 'running',
+    );
+    this.outputBeforeProviderRecovery = running.nextOutputAfterId ?? 0;
     this.reconnectDockerLinks();
   },
 );
@@ -122,18 +166,21 @@ When(
 Then(
   'persisted credential references, compute providers and ended execution records remain intact',
   async function (this: AcceptanceWorld) {
+    const isGitLab = this.onGitLab;
+    const credentialName = isGitLab ? 'gitlab-ci-token' : 'alice-git-cred';
+    const providerName = isGitLab ? 'gitlab-ci' : 'alice-nf14-prov';
     const creds = await this.requestAs('alice', 'GET', '/me/credentials');
     assert.equal(creds.status, 200);
     assert.ok(
       (creds.json as Array<{ name: string }>).some(
-        (c) => c.name === 'alice-git-cred',
+        (c) => c.name === this.actualName(credentialName),
       ),
     );
     const provs = await this.requestAs('alice', 'GET', '/me/compute-providers');
     assert.equal(provs.status, 200);
     assert.ok(
       (provs.json as Array<{ name: string }>).some(
-        (p) => p.name === 'alice-nf14-prov',
+        (p) => p.name === this.actualName(providerName),
       ),
     );
     const completedId = this.executionsByKey.get('nf14CompletedId')!;
@@ -149,72 +196,67 @@ Then(
 
 Then(
   '{string} continues running with its original process start time \\(not restarted) and new output continues to be collected',
+  { timeout: GITLAB_OUTPUT_TIMEOUT_MS + 10_000 },
   async function (this: AcceptanceWorld, _dtName: string) {
-    const continuousId = this.executionsByKey.get('nf14ContinuousId')!;
-    const current = inspectExecutionContainer(continuousId);
-    assert.equal(current.Running, true);
-    assert.equal(current.StartedAt, this.savedContainerStartedAt);
-
-    const beforeRes = await this.requestAs(
-      'alice',
-      'GET',
-      `/executions/${continuousId}`,
+    const runningId = this.executionsByKey.get('nf14RunningId')!;
+    assert.equal(
+      await runningExecutionIdentity(this, runningId),
+      this.savedExecutionStart,
     );
-    const beforeLen = (beforeRes.json as ExecutionDetailsDto).output.length;
+    const cursor = this.outputBeforeProviderRecovery ?? 0;
     await this.waitForExecution(
       'alice',
-      continuousId,
-      (d) => d.status === 'running' && d.output.length > beforeLen,
-      15_000,
+      runningId,
+      (d) =>
+        d.status === 'running' &&
+        d.reachability.isReachable &&
+        (d.nextOutputAfterId ?? 0) > cursor,
+      this.onGitLab ? GITLAB_OUTPUT_TIMEOUT_MS : 20_000,
     );
   },
 );
 
 Then(
   'the pending termination completes to status {string} with zero exclusive resources left',
+  { timeout: GITLAB_SETTLE_TIMEOUT_MS + 10_000 },
   async function (this: AcceptanceWorld, expectedStatus: string) {
     const termId = this.executionsByKey.get('nf14TerminatingId')!;
     const done = await this.waitForExecution(
       'alice',
       termId,
       (d) => d.status === expectedStatus && d.releaseState === 'released',
-      25_000,
+      this.onGitLab ? GITLAB_SETTLE_TIMEOUT_MS : 25_000,
     );
     assert.equal(done.status, expectedStatus);
-    assert.equal(listExecutionContainerIds(termId).length, 0);
-    assert.equal(listExecutionNetworkIds(termId).length, 0);
+    if (this.onGitLab) {
+      await assertGitLabPipelineCanceled(termId);
+    } else {
+      assert.equal(listExecutionContainerIds(termId).length, 0);
+      assert.equal(listExecutionNetworkIds(termId).length, 0);
+    }
   },
 );
 
 When(
   'connectivity between the ExecMS and {string} is interrupted across multiple observation intervals',
   async function (this: AcceptanceWorld, _providerLabel: string) {
-    this.disconnectDockerTls();
     assert.ok(this.lastExecutionId);
-    const deadline = Date.now() + 25_000;
-    let sawUnreachable = false;
-    while (Date.now() < deadline) {
-      const check = await this.requestAs(
-        'alice',
-        'GET',
-        `/executions/${this.lastExecutionId}`,
-      );
-      if (
-        check.status === 200 &&
-        (check.json as ExecutionDetailsDto).reachability.isReachable === false
-      ) {
-        sawUnreachable = true;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 400));
-    }
-    assert.equal(
-      sawUnreachable,
-      true,
-      'ExecMS did not mark provider unreachable within timeout',
+    disconnectProvider(this);
+    const unreachable = await this.waitForExecution(
+      'alice',
+      this.lastExecutionId,
+      (d) => !d.reachability.isReachable,
+      25_000,
     );
-    // Keep unreachable across additional 1s observe intervals
-    await new Promise((r) => setTimeout(r, 2500));
+    const later = await this.waitForExecution(
+      'alice',
+      this.lastExecutionId,
+      (d) =>
+        !d.reachability.isReachable &&
+        d.reachability.lastAttemptAt !== unreachable.reachability.lastAttemptAt,
+      15_000,
+    );
+    this.outputBeforeProviderRecovery = later.nextOutputAfterId ?? 0;
   },
 );
 
@@ -243,13 +285,19 @@ When(
 
 Then(
   'status observation and output collection resume and subsequent termination succeeds cleanly',
+  { timeout: GITLAB_OUTPUT_TIMEOUT_MS + GITLAB_SETTLE_TIMEOUT_MS + 10_000 },
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
+    const isGitLab = this.onGitLab;
+    const cursor = this.outputBeforeProviderRecovery ?? 0;
     const recovered = await this.waitForExecution(
       'alice',
       this.lastExecutionId,
-      (d) => d.status === 'running' && d.reachability.isReachable === true,
-      15_000,
+      (d) =>
+        d.status === 'running' &&
+        d.reachability.isReachable &&
+        (d.nextOutputAfterId ?? 0) > cursor,
+      isGitLab ? GITLAB_OUTPUT_TIMEOUT_MS : 20_000,
     );
     assert.equal(recovered.reachability.isReachable, true);
 
@@ -263,9 +311,12 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) => d.status === 'terminated' && d.releaseState === 'released',
-      20_000,
+      isGitLab ? GITLAB_SETTLE_TIMEOUT_MS : 20_000,
     );
     assert.equal(done.status, 'terminated');
+    if (isGitLab) {
+      await assertGitLabPipelineCanceled(this.lastExecutionId);
+    }
   },
 );
 
@@ -332,6 +383,37 @@ Then(
   },
 );
 
+function edgeHttpStatus(url: string, bearerToken?: string): number {
+  const script =
+    'const headers = process.env.NF17_TOKEN ? { Authorization: `Bearer ${process.env.NF17_TOKEN}` } : {}; ' +
+    'fetch(process.env.NF17_URL, { headers, signal: AbortSignal.timeout(5000) })' +
+    '.then((r) => console.log(r.status))' +
+    '.catch((e) => { console.error(e); process.exit(1); });';
+  const args = ['exec', '-e', `NF17_URL=${url}`];
+  if (bearerToken) {
+    args.push('-e', `NF17_TOKEN=${bearerToken}`);
+  }
+  args.push(TEST_STUBS_CONTAINER, 'node', '-e', script);
+  return Number(runDocker(args));
+}
+
+async function waitForEdgeHealthReady(
+  containerName: string,
+  timeoutMs = 45_000,
+): Promise<void> {
+  const url = `http://${containerName}:4004/health/ready`;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (edgeHttpStatus(url) === 200) return;
+    } catch {
+      // retry until ready
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
 Given(
   'the ExecMS is reconfigured via environment\\/configuration settings to a second standards-compliant OIDC authorisation server without code changes',
   { timeout: 60_000 },
@@ -351,6 +433,7 @@ Given(
     ]);
     const containerName = `dtaas-nf17-${Date.now()}`;
     this.tempContainers.push(containerName);
+    this.executionsByKey.set('nf17ContainerName', containerName);
 
     runDocker([
       'create',
@@ -358,8 +441,6 @@ Given(
       containerName,
       '--network',
       COMPOSE_NETWORK_EDGE,
-      '-p',
-      '127.0.0.1:18089:4004',
       '-e',
       'EXECUTION_MANAGER_HOSTNAME=0.0.0.0',
       '-e',
@@ -392,25 +473,21 @@ Given(
     ]);
     connectContainerToNetwork(COMPOSE_NETWORK_CONTROL, containerName);
     runDocker(['start', containerName]);
-    await waitForHealthReady('http://127.0.0.1:18089', 45_000);
+    await waitForEdgeHealthReady(containerName, 45_000);
   },
 );
 
 When(
   'a caller sends an authenticated REST request with a valid JWT from the second issuer and another with a JWT from the previous issuer',
   async function (this: AcceptanceWorld) {
+    const containerName = this.executionsByKey.get('nf17ContainerName')!;
     const secondAuth = await this.ensureAltUser('alice');
     const firstAuth = await this.ensureUser('alice');
-    const secondRes = await this.requestRaw('GET', '/me/executions', {
-      baseUrl: 'http://127.0.0.1:18089/execution-manager',
-      bearerToken: secondAuth.token,
-    });
-    const firstRes = await this.requestRaw('GET', '/me/executions', {
-      baseUrl: 'http://127.0.0.1:18089/execution-manager',
-      bearerToken: firstAuth.token,
-    });
-    this.executionsByKey.set('nf17SecondStatus', String(secondRes.status));
-    this.executionsByKey.set('nf17FirstStatus', String(firstRes.status));
+    const endpoint = `http://${containerName}:4004/execution-manager/me/executions`;
+    const secondStatus = edgeHttpStatus(endpoint, secondAuth.token);
+    const firstStatus = edgeHttpStatus(endpoint, firstAuth.token);
+    this.executionsByKey.set('nf17SecondStatus', String(secondStatus));
+    this.executionsByKey.set('nf17FirstStatus', String(firstStatus));
   },
 );
 
@@ -511,10 +588,11 @@ When(
 
 Then(
   'management operations succeed over HTTP\\/REST and corresponding status notifications arrive via the MQTT broker',
+  { timeout: MQTT_NOTIFICATION_TIMEOUT_MS + 5_000 },
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
     const execId = this.lastExecutionId;
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + MQTT_NOTIFICATION_TIMEOUT_MS;
     const statuses = new Set<string>();
     while (Date.now() < deadline) {
       for (const msg of this.mqttEvents) {

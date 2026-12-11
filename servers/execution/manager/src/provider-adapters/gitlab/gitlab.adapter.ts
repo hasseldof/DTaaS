@@ -45,9 +45,9 @@ const PRE_RUN_JOB_STATUSES = new Set([
   'preparing',
   'pending',
 ]);
-const CANCEL_POLL_INTERVAL_MS = 250;
-// Shorter than the default stop timeout, so an unconfirmed cancel ends as a retryable outcome.
-const CANCEL_WAIT_TIMEOUT_MS = 10_000;
+const CANCEL_POLL_INTERVAL_MS = 2_000;
+// Shorter than the GitLab stop/release timeout, so an unconfirmed cancel ends as retryable.
+const CANCEL_WAIT_TIMEOUT_MS = 25_000;
 
 interface ParsedPipelineHandle {
   readonly project: string;
@@ -56,6 +56,11 @@ interface ParsedPipelineHandle {
 
 interface GitLabTraceCursor {
   readonly jobs: Record<string, number>;
+}
+
+function serializeFileVariable(value: object): string {
+  // GitLab expands dollar references even in pipeline file variables. JSON decoding restores them.
+  return JSON.stringify(value).replaceAll('$', '\\u0024');
 }
 
 function formatPipelineHandle(project: string, pipelineId: number): string {
@@ -241,7 +246,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
           : []),
         {
           key: 'DTAAS_JOB_SPEC',
-          value: JSON.stringify(jobSpec),
+          value: serializeFileVariable(jobSpec),
           variable_type: 'file',
         },
       ];
@@ -254,7 +259,7 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         );
         variables.push({
           key: 'DTAAS_RUNTIME_CONFIG',
-          value: JSON.stringify(runtimeBundle),
+          value: serializeFileVariable(runtimeBundle),
           variable_type: 'file',
         });
       }
@@ -377,6 +382,8 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
 
       let endReason: ObservedEndReason;
       let exitCode: number | undefined;
+      let reportedStartedAt = executeStartedAt;
+      const failureReason = executeJob?.failure_reason ?? null;
       if (pipeline.status === 'success') {
         endReason = 'exited';
         exitCode = 0;
@@ -386,20 +393,24 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         jobs.some((j) => j.failure_reason === 'job_execution_timeout')
       ) {
         endReason = 'platform_time_limit';
-      } else if (!executeStartedAt) {
+      } else if (
+        !executeStartedAt ||
+        (failureReason !== null && failureReason !== 'script_failure')
+      ) {
         endReason = 'start_failed';
+        reportedStartedAt = undefined;
       } else {
         endReason = 'exited_nonzero';
-        exitCode = 1;
       }
 
+      const reasonSuffix = failureReason ? ` (${failureReason})` : '';
       return {
         isReachable: true,
         observedStatus: 'ended',
-        ...(executeStartedAt ? { executeStartedAt } : {}),
+        ...(reportedStartedAt ? { executeStartedAt: reportedStartedAt } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         endReason,
-        platformDetail: `Pipeline #${pipeline.id} finished with status "${pipeline.status}"`,
+        platformDetail: `Pipeline #${pipeline.id} finished with status "${pipeline.status}"${reasonSuffix}`,
         outputChunks,
         updatedLogCursor,
         activeLifecycleScriptHandles: [],
@@ -594,7 +605,10 @@ export default class GitLabComputeProviderAdapter implements IComputeProviderAda
         }
         throw error;
       }
-      if (!TERMINAL_PIPELINE_STATUSES.has(current.status)) {
+      if (
+        !TERMINAL_PIPELINE_STATUSES.has(current.status) &&
+        current.status !== 'canceling'
+      ) {
         try {
           await this.gitlab.cancelPipeline(
             conn,

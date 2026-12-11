@@ -61,38 +61,46 @@ Feature: Execution Start-up
 
   @FR3
   Scenario Outline: Reject an invalid execution request
+    Given a compatible compute provider "<provider>" is registered and reachable
     When "alice" submits an execution request with <defect>
     Then the request is rejected with a reason identifying <expected_cause>
     And no execution record or compute-provider environment is created
 
     @docker
     Examples:
-      | defect                                            | expected_cause        |
-      | a malformed DT configuration                      | invalid configuration |
-      | an unknown credential reference in Ca             | unknown credential    |
-      | an unknown compute provider                       | unknown provider      |
-      | a continuous DT targeting a one-off-only provider | incompatible provider |
+      | provider        | defect                                            | expected_cause        |
+      | platform-docker | a malformed DT configuration                      | invalid configuration |
+      | platform-docker | an unknown credential reference in Ca             | unknown credential    |
+      | platform-docker | an unknown compute provider                       | unknown provider      |
+      | platform-docker | a continuous DT targeting a one-off-only provider | incompatible provider |
 
-  @FR8 @FR13 @docker
-  Scenario Outline: Clean up resources when execution start-up fails on Docker
-    Given a valid execution request where <failure_condition> on "docker-local"
+    @gitlab
+    Examples:
+      | provider  | defect                                            | expected_cause        |
+      | gitlab-ci | a malformed DT configuration                      | invalid configuration |
+      | gitlab-ci | an unknown credential reference in Ca             | unknown credential    |
+      | gitlab-ci | an unknown compute provider                       | unknown provider      |
+      | gitlab-ci | a continuous DT targeting a one-off-only provider | incompatible provider |
+
+  @FR8 @FR13
+  Scenario Outline: Clean up resources when execution start-up fails
+    Given a valid execution request where <failure_condition> on "<provider>"
     When "alice" submits the execution request and asynchronous start-up fails
     Then the execution reaches status "failed" with the failure cause recorded
     And any available start-up output is collected
-    And no exclusive resources for that execution remain on "docker-local"
+    And no exclusive resources for that execution remain on "<provider>"
 
+    @docker
     Examples:
-      | failure_condition                              |
-      | the requested environment image does not exist |
-      | the target compute provider is unreachable     |
+      | provider     | failure_condition                              |
+      | docker-local | the requested environment image does not exist |
+      | docker-local | the target compute provider is unreachable     |
 
-  @FR8 @FR13 @gitlab
-  Scenario: Clean up resources when execution start-up fails on GitLab
-    Given a compatible compute provider "gitlab-ci" is registered and reachable
-    And a valid execution request where "the target GitLab ref does not exist" on "gitlab-ci"
-    When "alice" submits the execution request and asynchronous start-up fails
-    Then the execution reaches status "failed" with the failure cause recorded
-    And no exclusive resources for that execution remain on "gitlab-ci"
+    @gitlab
+    Examples:
+      | provider  | failure_condition                              |
+      | gitlab-ci | the requested environment image does not exist |
+      | gitlab-ci | the target compute provider is unreachable     |
 
   @FR30 @could @docker
   Scenario: Automatically select a compatible registered compute provider

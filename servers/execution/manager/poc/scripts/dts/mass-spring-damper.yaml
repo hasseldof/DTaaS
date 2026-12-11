@@ -1,0 +1,84 @@
+# Real DTaaS example (dtaas/dt/*/v1alpha1)
+# Upstream DT: INTO-CPS-Association/DTaaS-examples (branch: devops) — mass-spring-damper
+#
+# Runs on GitLab CI by default (`user:my-gitlab`), or pass
+# `--provider platform:platform-docker` (or `--provider auto`) to run-dt.mjs.
+#
+# Stages the simulation configuration and Maestro 2.3.0 from DTaaS-examples,
+# and both FMI 2.0 models from the original mass-spring-damper repository.
+# The inline execute script uses /dt paths for both providers.
+schema: dtaas/dt/manifest/v1alpha1
+id: mass-spring-damper
+version: "2.3.0"
+mode: one_off
+workingDir: /dt/digital_twins/mass-spring-damper
+lifecycle:
+  execute:
+    - /bin/bash
+    - /dt/digital_twins/mass-spring-damper/lifecycle/execute
+---
+schema: dtaas/dt/asset/v1alpha1
+name: msd-dt
+mode: stage
+targetPath: /dt/digital_twins/mass-spring-damper
+source:
+  type: git
+  uri: https://github.com/INTO-CPS-Association/DTaaS-examples.git
+  branch: devops
+  subpath: digital_twins/mass-spring-damper
+---
+schema: dtaas/dt/asset/v1alpha1
+name: msd-models
+mode: stage
+targetPath: /dt/models
+source:
+  type: git
+  uri: https://github.com/INTO-CPS-Association/example-mass_spring_damper.git
+  branch: master
+  subpath: FMUs/20-Sim
+---
+schema: dtaas/dt/asset/v1alpha1
+name: msd-tools
+mode: stage
+targetPath: /dt/common/tools
+source:
+  type: git
+  uri: https://github.com/INTO-CPS-Association/DTaaS-examples.git
+  branch: devops
+  subpath: common/tools
+---
+schema: dtaas/dt/asset/v1alpha1
+name: msd-execute-override
+mode: stage
+targetPath: /dt/digital_twins/mass-spring-damper
+source:
+  type: inline
+  files:
+    lifecycle/execute: |
+      #!/bin/bash
+      set -euo pipefail
+      mkdir -p /dt/data/mass-spring-damper/output
+      cp /dt/models/MassSpringDamper1.fmu .
+      cp /dt/models/MassSpringDamper2.fmu .
+      java -jar /dt/common/tools/maestro-2.3.0-jar-with-dependencies.jar \
+        import -output /dt/data/mass-spring-damper/output \
+        --dump-intermediate sg1 cosim.json time.json \
+        -i -vi FMI2 output-dir > debug.log 2>&1
+      echo "MSD_COSIM_COMPLETE"
+      head -n 3 /dt/data/mass-spring-damper/output/outputs.csv
+      tail -n 3 /dt/data/mass-spring-damper/output/outputs.csv
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: user
+  name: my-gitlab
+image: eclipse-temurin:17-jre
+os: linux
+arch: amd64
+resources:
+  cpuCores: 2
+  memoryMb: 1024
+  pidsLimit: 256
+timeouts:
+  stagingSec: 180
+  maxRuntimeSec: 300

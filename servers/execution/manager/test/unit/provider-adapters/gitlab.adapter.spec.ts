@@ -367,9 +367,25 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
     expect(mutated).toBe(false);
 
     // Valid start (omits branch on provider -> auto-resolves project.default_branch = 'master')
+    const config = makeConfig();
+    const script =
+      '#!/bin/sh\ni=0\nwhile [ "$i" -lt 2 ]; do i=$((i + 1)); done\n';
+    const label = '${LITERAL}';
     const started = await adapter.start({
       executionId: 'exec-gl-1',
-      config: makeConfig(true),
+      config: {
+        ...config,
+        manifest: { ...config.manifest, parameters: { label } },
+        assets: [
+          ...config.assets,
+          {
+            name: 'script',
+            mode: 'stage',
+            targetPath: '/dt',
+            source: { type: 'inline', files: { 'lifecycle/execute': script } },
+          },
+        ],
+      },
       snapshot: makeSnapshot({ runnerTag: 'linux' }),
       secrets: {
         compute_provider: { kind: 'token', token: 'glpat-valid' },
@@ -406,6 +422,12 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
     expect(jobSpecVar?.variable_type).toBe('file');
     expect(jobSpecVar?.value).toContain('glpat-stage-only');
     expect(jobSpecVar?.value).not.toContain('glpat-valid');
+    expect(jobSpecVar?.value).not.toContain('$');
+    expect(
+      JSON.parse(jobSpecVar?.value ?? '{}').staged[1].source.files[
+        'lifecycle/execute'
+      ],
+    ).toBe(script);
 
     const runtimeVar = pipeline.variables.find(
       (v) => v.key === 'DTAAS_RUNTIME_CONFIG',
@@ -413,6 +435,8 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
     expect(runtimeVar?.variable_type).toBe('file');
     expect(runtimeVar?.value).not.toContain('glpat-valid');
     expect(runtimeVar?.value).not.toContain('glpat-stage-only');
+    expect(runtimeVar?.value).not.toContain('$');
+    expect(JSON.parse(runtimeVar?.value ?? '{}').parameters).toEqual({ label });
 
     // Crash retry runs search-only (MUST NOT re-POST)
     const recoveredResources: typeof resources = [];
@@ -598,7 +622,7 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
           stage: 'execute',
           status: 'failed',
           started_at: '2026-12-03T15:00:00.000Z',
-          failure_reason: 'runner_system_failure',
+          failure_reason: 'runner_configuration_error',
           trace: 'attempt 1 failed\n',
         },
         {
@@ -632,6 +656,92 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
       endReason: 'platform_time_limit',
       executeStartedAt: new Date('2026-12-03T15:01:00.000Z'),
     });
+
+    // 3b. observe() maps runner/image startup failure_reason to start_failed without backfilling executeStartedAt
+    const pullFailPid = 601;
+    pipelines.set(pullFailPid, {
+      id: pullFailPid,
+      project_id: 77,
+      ref: 'main',
+      status: 'failed',
+      variables: [{ key: 'DTAAS_EXECUTION_ID', value: 'exec-gl-pull-fail' }],
+      jobs: [
+        {
+          id: 920,
+          name: 'execute_untagged',
+          stage: 'execute',
+          status: 'failed',
+          started_at: '2026-12-03T15:02:00.000Z',
+          failure_reason: 'runner_configuration_error',
+          trace: 'ERROR: Job failed: failed to pull image\n',
+        },
+      ],
+    });
+    const obsPullFail = await adapter.observe({
+      executionId: 'exec-gl-pull-fail',
+      config: makeConfig(),
+      snapshot: makeSnapshot(),
+      secrets: { compute_provider: { kind: 'token', token: 'glpat-valid' } },
+      resources: [
+        {
+          kind: 'GITLAB_PIPELINE',
+          platformHandle: `dtaas/runner:${pullFailPid}`,
+        },
+      ],
+      logCursor: null,
+      unconfirmedScriptHandles: [],
+    });
+    expect(obsPullFail).toMatchObject({
+      isReachable: true,
+      observedStatus: 'ended',
+      endReason: 'start_failed',
+    });
+    expect(
+      obsPullFail.isReachable && obsPullFail.executeStartedAt,
+    ).toBeUndefined();
+    expect(obsPullFail.isReachable && obsPullFail.exitCode).toBeUndefined();
+
+    // 3c. observe() maps script_failure to exited_nonzero without fabricating an exitCode
+    const scriptFailPid = 602;
+    pipelines.set(scriptFailPid, {
+      id: scriptFailPid,
+      project_id: 77,
+      ref: 'main',
+      status: 'failed',
+      variables: [{ key: 'DTAAS_EXECUTION_ID', value: 'exec-gl-script-fail' }],
+      jobs: [
+        {
+          id: 921,
+          name: 'execute_untagged',
+          stage: 'execute',
+          status: 'failed',
+          started_at: '2026-12-03T15:03:00.000Z',
+          failure_reason: 'script_failure',
+          trace: 'AT_FAILING_BEFORE_EXIT\n',
+        },
+      ],
+    });
+    const obsScriptFail = await adapter.observe({
+      executionId: 'exec-gl-script-fail',
+      config: makeConfig(),
+      snapshot: makeSnapshot(),
+      secrets: { compute_provider: { kind: 'token', token: 'glpat-valid' } },
+      resources: [
+        {
+          kind: 'GITLAB_PIPELINE',
+          platformHandle: `dtaas/runner:${scriptFailPid}`,
+        },
+      ],
+      logCursor: null,
+      unconfirmedScriptHandles: [],
+    });
+    expect(obsScriptFail).toMatchObject({
+      isReachable: true,
+      observedStatus: 'ended',
+      endReason: 'exited_nonzero',
+      executeStartedAt: new Date('2026-12-03T15:03:00.000Z'),
+    });
+    expect(obsScriptFail.isReachable && obsScriptFail.exitCode).toBeUndefined();
 
     // 4. Pagination past page 1 (>20 pipelines) + release() discovering and cancelling
     for (let i = 0; i < 22; i += 1) {
@@ -686,12 +796,13 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
     });
   });
 
-  it('stops waiting for a cancelled pipeline after a bounded time and reports it as unreachable', async () => {
+  it('stops waiting for a canceling pipeline after a bounded time without re-posting cancel', async () => {
     jest.useFakeTimers();
     const controller = new AbortController();
+    const cancelSpy = jest.fn(async () => ({ id: 42, status: 'canceling' }));
     const adapter = makeAdapter({
-      getPipeline: async () => ({ id: 42, status: 'running' }),
-      cancelPipeline: async () => ({ id: 42, status: 'canceling' }),
+      getPipeline: async () => ({ id: 42, status: 'canceling' }),
+      cancelPipeline: cancelSpy,
     } as unknown as IGitLabClient);
     let result: ReleaseResult | undefined;
     const pending = adapter
@@ -712,7 +823,8 @@ describe('GitLabComputeProviderAdapter + GitLabClient (direct single-pipeline fa
         () => undefined,
       );
     try {
-      await jest.advanceTimersByTimeAsync(11_000);
+      await jest.advanceTimersByTimeAsync(26_000);
+      expect(cancelSpy).not.toHaveBeenCalled();
       expect(result).toMatchObject({
         outcome: 'unreachable',
         detail: expect.stringContaining('not terminal'),

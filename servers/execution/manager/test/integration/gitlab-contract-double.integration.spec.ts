@@ -8,13 +8,11 @@ import {
   type ProviderResourceRef,
 } from '../../src/provider-adapters/index.js';
 import type { ComputeProviderSnapshot } from '../../src/provider-registry/index.js';
-import { createIntegrationConfig, RUN_LIVE } from './support/live-env.js';
-
-const describeLive = RUN_LIVE ? describe : describe.skip;
+import { createIntegrationConfig } from './support/live-env.js';
 
 jest.setTimeout(20_000);
 
-describeLive('GitLab HTTP contract double integration', () => {
+describe('GitLab HTTP contract double integration', () => {
   let server: http.Server;
   let baseUrl: string;
   let failNextPost = false;

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { type IWorldOptions, World } from '@cucumber/cucumber';
 import mqtt, { type MqttClient } from 'mqtt';
 import type {
@@ -5,6 +6,7 @@ import type {
   ExecutionSummaryDto,
 } from '../../../src/executions/index.js';
 import type { SerializedExecutionEvent } from '../../../src/mqtt/index.js';
+import { setGitLabPipelineSearchBlocked } from './gitlab-relay.js';
 import {
   COMPOSE_NETWORK_CONTROL,
   DOCKER_TLS_CONTAINER,
@@ -55,12 +57,19 @@ export class AcceptanceWorld extends World {
   readonly tempContainers: string[] = [];
   readonly tempDatabases: string[] = [];
   dockerTlsDeleteBlocked = false;
+  gitLabSearchBlocked = false;
+  // Each scenario registers its resources under its own names, so a resource
+  // that an earlier run could not remove never collides with this one.
+  private readonly nameSuffix = `-${randomBytes(3).toString('hex')}`;
+  private readonly actualNames = new Map<string, string>();
+  private readonly gitLabProviderNames = new Set<string>(['gitlab-ci']);
 
   lastResponse: HttpResponseRecord | undefined;
   lastExecutionId: string | undefined;
   secondExecutionId: string | undefined;
   lastSaveActionId: string | undefined;
-  savedContainerStartedAt: string | undefined;
+  savedExecutionStart: string | undefined;
+  outputBeforeProviderRecovery: number | undefined;
   selectedProviderName = 'platform-docker';
   private mqttClient: MqttClient | undefined;
   readonly mqttEvents: ReceivedMqttEvent[] = [];
@@ -210,6 +219,18 @@ export class AcceptanceWorld extends World {
     });
   }
 
+  actualName(name: string): string {
+    return this.actualNames.get(name) ?? name;
+  }
+
+  isGitLabProvider(name: string): boolean {
+    return this.gitLabProviderNames.has(name);
+  }
+
+  get onGitLab(): boolean {
+    return this.isGitLabProvider(this.selectedProviderName);
+  }
+
   resolveProviderName(label: string): string {
     if (label === 'docker-local' || label === 'Docker' || label === 'docker') {
       return 'platform-docker';
@@ -256,13 +277,18 @@ export class AcceptanceWorld extends World {
             : '';
     this.trackSecret(secretText);
 
-    const res = await this.requestAs(username, 'POST', '/me/credentials', spec);
+    const name = `${spec.name}${this.nameSuffix}`;
+    const res = await this.requestAs(username, 'POST', '/me/credentials', {
+      ...spec,
+      name,
+    });
     if (res.status !== 201) {
       throw new Error(
         `Failed creating credential ${key}: ${res.status} ${res.bodyText}`,
       );
     }
     const id = (res.json as { id: string }).id;
+    this.actualNames.set(spec.name, name);
     this.credentialsByUserAndName.set(key, id);
     this.createdCredentialIds.push({ user: username, id });
     return id;
@@ -285,11 +311,15 @@ export class AcceptanceWorld extends World {
     const existing = this.providersByUserAndName.get(key);
     if (existing) return existing;
 
+    const name = `${spec.name}${this.nameSuffix}`;
     const res = await this.requestAs(
       username,
       'POST',
       '/me/compute-providers',
-      spec,
+      {
+        ...spec,
+        name,
+      },
     );
     if (res.status !== 201) {
       throw new Error(
@@ -297,6 +327,8 @@ export class AcceptanceWorld extends World {
       );
     }
     const id = (res.json as { id: string }).id;
+    this.actualNames.set(spec.name, name);
+    if (spec.providerKind === 'gitlab') this.gitLabProviderNames.add(spec.name);
     this.providersByUserAndName.set(key, id);
     this.createdProviderIds.push({ user: username, id });
     return id;
@@ -378,8 +410,21 @@ export class AcceptanceWorld extends World {
     this.dockerTlsDeleteBlocked = false;
   }
 
+  blockGitLabPipelineSearch(): void {
+    setGitLabPipelineSearchBlocked(true);
+    this.gitLabSearchBlocked = true;
+  }
+
   reconnectDockerLinks(): void {
     this.unblockDockerTlsDeletes();
+    if (this.gitLabSearchBlocked) {
+      try {
+        setGitLabPipelineSearchBlocked(false);
+      } catch {
+        // ignore cleanup failures
+      }
+      this.gitLabSearchBlocked = false;
+    }
     while (this.disconnectedLinks.length > 0) {
       const item = this.disconnectedLinks.pop()!;
       const aliasArgs = item.aliases.flatMap((a) => ['--alias', a]);

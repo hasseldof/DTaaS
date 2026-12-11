@@ -20,17 +20,25 @@ Feature: Security (Authentication, Isolation and Credential Confidentiality)
 
   @NF3
   Scenario Outline: Enforce default owner-only access to executions
-    Given "alice" owns an active execution on "docker-local"
+    Given "alice" owns an active execution on "<provider>"
     And DT user "bob" is authenticated with the ExecMS
     When "bob" attempts to <operation> "alice"'s execution
     Then the request is rejected
     And "alice"'s execution continues unaffected
 
+    @docker
     Examples:
-      | operation |
-      | query     |
-      | save      |
-      | terminate |
+      | provider     | operation |
+      | docker-local | query     |
+      | docker-local | save      |
+      | docker-local | terminate |
+
+    @gitlab
+    Examples:
+      | provider  | operation |
+      | gitlab-ci | query     |
+      | gitlab-ci | save      |
+      | gitlab-ci | terminate |
 
   @NF5
   Scenario Outline: Isolate private user credentials between DT users
@@ -60,17 +68,39 @@ Feature: Security (Authentication, Isolation and Credential Confidentiality)
       | target in an execution request |
 
   @NF7
-  Scenario: Persist credential references only without storing raw secrets
-    Given "alice" has registered recognisable test credentials and run an execution using them
+  Scenario Outline: Persist credential references only without storing raw secrets
+    Given a compatible compute provider "<provider>" is registered and reachable
+    And "alice" has registered recognisable test credentials and run an execution using them
     When the ExecMS's persistent data store is inspected directly
     Then records contain credential references only
     And none of the recognisable credential secret values appear in any ExecMS record outside collected DT output
 
+    @docker
+    Examples:
+      | provider        |
+      | platform-docker |
+
+    @gitlab
+    Examples:
+      | provider  |
+      | gitlab-ci |
+
   @NF8 @should
-  Scenario: Omit credential secret values from ExecMS-generated service messages
-    Given "alice" has registered recognisable test credentials
+  Scenario Outline: Omit credential secret values from ExecMS-generated service messages
+    Given a compatible compute provider "<provider>" is registered and reachable
+    And "alice" has registered recognisable test credentials
     When "alice" performs credential CRUD, provider CRUD, execution start/query/list, and triggers a failed asset-store or provider authentication error
     Then none of the recognisable credential secret values appear in any ExecMS-generated REST response, error detail or MQTT status notification
+
+    @docker
+    Examples:
+      | provider        |
+      | platform-docker |
+
+    @gitlab
+    Examples:
+      | provider  |
+      | gitlab-ci |
 
   @NF9 @docker
   Scenario: Deliver only declared credentials to an execution environment

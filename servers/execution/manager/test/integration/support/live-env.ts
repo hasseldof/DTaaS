@@ -5,8 +5,6 @@ import type { IConfig } from '../../../src/config/config.interface.js';
 import type { SecretPayload } from '../../../src/credentials/index.js';
 import { runMigrations } from '../../../src/database/migration.runner.js';
 
-export const RUN_LIVE = process.env.RUN_LIVE_INTEGRATION === '1';
-
 export const LIVE_PG_BASE_URL =
   process.env.LIVE_PG_BASE_URL ??
   'postgresql://execms:execms_poc_pass@127.0.0.1:15433';

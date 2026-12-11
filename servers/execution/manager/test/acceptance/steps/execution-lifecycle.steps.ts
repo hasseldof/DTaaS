@@ -6,17 +6,30 @@ import type {
 } from '../../../src/executions/index.js';
 import type { DtConfigPayload } from '../fixtures/dt-fixtures.js';
 import {
-  assertNoExecutionResourcesLeft,
+  assertNoProviderResourcesLeft,
   buildFixtureForProvider,
   ensureProviderReady,
+  registerGitLabProvider,
   setupStandardUserCredentials,
   submitExecutionConfig,
 } from '../support/execution-helpers.js';
 import {
+  assertGitLabPipelineCanceled,
+  findGitLabPipelines,
+  gitLabExecuteJobTrace,
+  gitLabPipelineIdOf,
+  interruptGitLab,
+  latestGitLabPipelineId,
+} from '../support/gitlab-relay.js';
+import {
   clearStubEvents,
   getStubEvents,
-  requireLiveGitLabEnv,
+  GITLAB_SETTLE_TIMEOUT_MS,
+  listAllExecutionContainerIds,
+  listExecutionContainerIds,
+  MQTT_NOTIFICATION_TIMEOUT_MS,
   runDocker,
+  setStubAuthPolicy,
 } from '../support/poc-infra.js';
 import type { AcceptanceWorld } from '../support/world.js';
 
@@ -30,6 +43,12 @@ When(
   ) {
     const provider = await ensureProviderReady(this, username, providerLabel);
     this.selectedProviderName = provider;
+    if (dtName === 'at-oneoff') {
+      await setStubAuthPolicy('data', 'alice-data-token-v1');
+      await setStubAuthPolicy('ce', 'alice-ce-token-v1');
+      await setStubAuthPolicy('cpt', 'alice-cpt-token-v1');
+      await clearStubEvents();
+    }
     const cfg = buildFixtureForProvider(this, dtName, provider);
     const res = await this.requestAs(username, 'POST', '/me/executions', cfg);
     this.lastResponse = res;
@@ -88,16 +107,31 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) =>
-        d.startedRunningAt !== null ||
-        d.status === 'running' ||
-        d.status === 'completed',
+        d.status === 'completed' ||
+        d.status === 'failed' ||
+        (d.startedRunningAt !== null &&
+          d.output.some((o) => o.content.includes('AT_ONEOFF_ENV:'))),
       provider === 'gitlab-ci' ? 40_000 : 25_000,
     );
-    assert.ok(
-      details.startedRunningAt !== null ||
-        details.status === 'running' ||
-        details.status === 'completed',
+    assert.notEqual(
+      details.status,
+      'failed',
+      `Execution failed unexpectedly: ${JSON.stringify(details)}`,
     );
+    assert.notEqual(details.startedRunningAt, null);
+    assert.ok(details.computeProviderId.length > 0);
+    const joined = details.output.map((o) => o.content).join('');
+    assert.match(
+      joined,
+      /AT_ONEOFF_ENV:[^\n]*:os=Linux:arch=x86_64:alpine=3\.21\./,
+      `Expected the alpine:3.21 linux/amd64 image from Ci, got output: ${joined}`,
+    );
+    if (provider !== 'gitlab-ci') {
+      assert.ok(
+        joined.includes('AT_ONEOFF_ENV:uid=1000:pids=64'),
+        `Expected non-root UID 1000 and pidsLimit 64 from Ci, got output: ${joined}`,
+      );
+    }
   },
 );
 
@@ -105,15 +139,24 @@ Then(
   'the assets declared in Ca are available in the execution environment',
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
+    const execId = this.lastExecutionId;
     const details = await this.waitForExecution(
       'alice',
-      this.lastExecutionId,
+      execId,
       (d) =>
-        d.output.length > 0 ||
+        d.output.some((o) =>
+          o.content.includes(`AT_ONEOFF_START:execId=${execId}`),
+        ) ||
         d.status === 'completed' ||
         d.status === 'failed',
+      this.onGitLab ? 40_000 : 25_000,
     );
-    assert.ok(details.output.length > 0 || details.startedRunningAt !== null);
+    assert.notEqual(details.status, 'failed', JSON.stringify(details));
+    const joined = details.output.map((o) => o.content).join('');
+    assert.ok(
+      joined.includes(`AT_ONEOFF_START:execId=${execId}`),
+      `Expected staged Ca execute script output for ${execId}, got: ${joined}`,
+    );
   },
 );
 
@@ -131,8 +174,10 @@ Then(
       (d) =>
         d.status === 'running' ||
         d.status === 'completed' ||
-        d.startedRunningAt !== null,
+        d.status === 'failed',
+      this.onGitLab ? 40_000 : 25_000,
     );
+    assert.notEqual(details.status, 'failed', JSON.stringify(details));
     assert.notEqual(details.startedRunningAt, null);
   },
 );
@@ -142,32 +187,40 @@ Then(
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
     const execId = this.lastExecutionId;
-    await this.waitForExecution(
+    const done = await this.waitForExecution(
       'alice',
       execId,
       (d) => d.status === 'completed' || d.status === 'failed',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      this.onGitLab ? 40_000 : 25_000,
+    );
+    assert.equal(
+      done.status,
+      'completed',
+      `Expected execution to complete after authenticated stub calls: ${JSON.stringify(done)}`,
     );
     const events = await getStubEvents();
-    const matching = events.filter((e) => e.executionId === execId);
+    const matching = events.filter(
+      (e) => e.executionId === execId && e.authHeaderPresent,
+    );
     const targets = new Set(matching.map((e) => e.target));
     assert.ok(
       targets.has('data'),
-      `Missing data stub access in ${JSON.stringify(events)}`,
+      `Missing authenticated data stub access in ${JSON.stringify(events)}`,
     );
     assert.ok(
       targets.has('ce'),
-      `Missing ce stub access in ${JSON.stringify(events)}`,
+      `Missing authenticated ce stub access in ${JSON.stringify(events)}`,
     );
     assert.ok(
       targets.has('cpt'),
-      `Missing cpt stub access in ${JSON.stringify(events)}`,
+      `Missing authenticated cpt stub access in ${JSON.stringify(events)}`,
     );
   },
 );
 
 Then(
   'the request is accepted and the execution reaches status {string} without configuring external integrations',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, _status: string) {
     assert.ok(this.lastResponse);
     assert.equal(this.lastResponse.status, 202);
@@ -175,9 +228,14 @@ Then(
     const details = await this.waitForExecution(
       'alice',
       this.lastExecutionId,
-      (d) => d.status === 'completed' || d.startedRunningAt !== null,
+      (d) =>
+        (d.status === 'completed' || d.status === 'failed') &&
+        d.releaseState !== 'pending',
+      this.onGitLab ? 60_000 : 25_000,
     );
     assert.notEqual(details.startedRunningAt, null);
+    // at-oneoff-offline exits non-zero if any runtime configuration reached it.
+    assert.equal(details.status, 'completed', JSON.stringify(details));
     const events = await getStubEvents();
     assert.equal(
       events.some((e) => e.executionId === this.lastExecutionId),
@@ -195,7 +253,8 @@ When(
   ) {
     const provider = await ensureProviderReady(this, username, providerLabel);
     this.selectedProviderName = provider;
-    const dtName = provider === 'gitlab-ci' ? 'at-oneoff' : 'at-continuous';
+    const dtName =
+      provider === 'gitlab-ci' ? 'at-oneoff-slow' : 'at-continuous';
     const cfg1 = buildFixtureForProvider(this, dtName, provider, {
       withConnections: false,
     });
@@ -233,6 +292,17 @@ Then(
       (d) => d.startedRunningAt !== null || d.status === 'running',
     );
     assert.notEqual(first.id, second.id);
+    if (this.onGitLab) {
+      assert.notEqual(
+        gitLabPipelineIdOf(first.id),
+        gitLabPipelineIdOf(second.id),
+      );
+    } else {
+      const firstContainers = listExecutionContainerIds(first.id);
+      const secondContainers = listExecutionContainerIds(second.id);
+      assert.ok(firstContainers.length > 0 && secondContainers.length > 0);
+      assert.ok(!firstContainers.some((c) => secondContainers.includes(c)));
+    }
     const summaryList = await this.requestAs('alice', 'GET', '/me/executions');
     const ids = new Set(
       (summaryList.json as ExecutionSummaryDto[]).map((e) => e.id),
@@ -244,6 +314,7 @@ Then(
 
 Then(
   'ending one execution leaves the other execution unaffected',
+  { timeout: GITLAB_SETTLE_TIMEOUT_MS + 15_000 },
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId && this.secondExecutionId);
     const secondBefore = await this.requestAs(
@@ -253,66 +324,105 @@ Then(
     );
     assert.equal(secondBefore.status, 200);
     const secStatus = (secondBefore.json as ExecutionDetailsDto).status;
-    if (secStatus === 'starting' || secStatus === 'running') {
-      const term1 = await this.requestAs(
-        'alice',
-        'POST',
-        `/executions/${this.lastExecutionId}/terminate`,
-      );
-      if (term1.status === 202) {
-        await this.waitForExecution(
-          'alice',
-          this.lastExecutionId,
-          (d) =>
-            d.status === 'terminated' ||
-            d.status === 'completed' ||
-            d.status === 'failed',
-        );
-      }
-      const secondAfter = await this.requestAs(
-        'alice',
-        'GET',
-        `/executions/${this.secondExecutionId}`,
-      );
-      assert.equal(secondAfter.status, 200);
-      assert.ok(
-        ['starting', 'running'].includes(
-          (secondAfter.json as ExecutionDetailsDto).status,
+    assert.ok(
+      secStatus === 'starting' || secStatus === 'running',
+      `Expected second execution to be active before terminating first, got ${secStatus}`,
+    );
+
+    const term1 = await this.requestAs(
+      'alice',
+      'POST',
+      `/executions/${this.lastExecutionId}/terminate`,
+    );
+    assert.equal(
+      term1.status,
+      202,
+      `Expected 202 terminating first execution, got ${term1.status}: ${term1.bodyText}`,
+    );
+
+    if (this.onGitLab) {
+      const [stopped, completed] = await Promise.all(
+        [this.lastExecutionId, this.secondExecutionId].map((id) =>
+          this.waitForExecution(
+            'alice',
+            id,
+            (d) => d.releaseState === 'released',
+            GITLAB_SETTLE_TIMEOUT_MS,
+          ),
         ),
       );
+      assert.equal(stopped.status, 'terminated');
+      assert.equal(completed.status, 'completed');
+      assert.equal(completed.outcome?.exitCode, 0);
+      return;
     }
+
+    const firstEnded = await this.waitForExecution(
+      'alice',
+      this.lastExecutionId,
+      (d) =>
+        d.status === 'terminated' ||
+        d.status === 'completed' ||
+        d.status === 'failed',
+      25_000,
+    );
+    assert.equal(firstEnded.status, 'terminated');
+
+    const secondAfter = await this.requestAs(
+      'alice',
+      'GET',
+      `/executions/${this.secondExecutionId}`,
+    );
+    assert.equal(secondAfter.status, 200);
+    assert.ok(
+      ['starting', 'running'].includes(
+        (secondAfter.json as ExecutionDetailsDto).status,
+      ),
+      `Expected second execution to remain active, got ${secondAfter.bodyText}`,
+    );
   },
 );
+
+async function recordStateBeforeRejection(
+  world: AcceptanceWorld,
+  username: string,
+): Promise<void> {
+  const before = await world.requestAs(username, 'GET', '/me/executions');
+  world.executionsByKey.set(
+    'beforeCount',
+    String((before.json as unknown[]).length),
+  );
+  world.executionsByKey.set(
+    'providerBefore',
+    world.onGitLab
+      ? String(await latestGitLabPipelineId())
+      : JSON.stringify(listAllExecutionContainerIds()),
+  );
+}
 
 When(
   '{string} submits an execution request with a malformed DT configuration',
   async function (this: AcceptanceWorld, username: string) {
-    const before = await this.requestAs(username, 'GET', '/me/executions');
-    this.executionsByKey.set(
-      'beforeCount',
-      String((before.json as unknown[]).length),
+    await recordStateBeforeRejection(this, username);
+    const cfg = buildFixtureForProvider(
+      this,
+      'at-oneoff-offline',
+      this.selectedProviderName,
+      { withConnections: false },
     );
-    await this.requestAs(username, 'POST', '/me/executions', [
-      {
-        schema: 'dtaas/dt/manifest/v99',
-        id: '',
-      },
-    ]);
+    cfg[0] = { schema: 'dtaas/dt/manifest/v99', id: '' };
+    await this.requestAs(username, 'POST', '/me/executions', cfg);
   },
 );
 
 When(
   '{string} submits an execution request with an unknown credential reference in Ca',
   async function (this: AcceptanceWorld, username: string) {
-    const before = await this.requestAs(username, 'GET', '/me/executions');
-    this.executionsByKey.set(
-      'beforeCount',
-      String((before.json as unknown[]).length),
-    );
+    await recordStateBeforeRejection(this, username);
     const cfg = buildFixtureForProvider(
       this,
       'at-git-private',
-      'platform-docker',
+      this.selectedProviderName,
       {
         withConnections: false,
         gitCredName: 'does-not-exist-cred',
@@ -325,11 +435,7 @@ When(
 When(
   '{string} submits an execution request with an unknown compute provider',
   async function (this: AcceptanceWorld, username: string) {
-    const before = await this.requestAs(username, 'GET', '/me/executions');
-    this.executionsByKey.set(
-      'beforeCount',
-      String((before.json as unknown[]).length),
-    );
+    await recordStateBeforeRejection(this, username);
     const cfg = buildFixtureForProvider(
       this,
       'at-oneoff-offline',
@@ -345,29 +451,25 @@ When(
 When(
   '{string} submits an execution request with a continuous DT targeting a one-off-only provider',
   async function (this: AcceptanceWorld, username: string) {
-    await this.createProvider(username, {
-      name: 'docker-oneoff-only',
-      providerKind: 'docker',
-      isContinuousSupported: false,
-      maxJobDurationSec: 120,
-      config: {
-        url: 'http://docker-socket-proxy:2375',
-        defaultUser: '1000:1000',
-      },
+    // GitLab is itself one-off only; on Docker the scenario registers one.
+    let target = this.selectedProviderName;
+    if (!this.onGitLab) {
+      target = 'docker-oneoff-only';
+      await this.createProvider(username, {
+        name: target,
+        providerKind: 'docker',
+        isContinuousSupported: false,
+        maxJobDurationSec: 120,
+        config: {
+          url: 'http://docker-socket-proxy:2375',
+          defaultUser: '1000:1000',
+        },
+      });
+    }
+    await recordStateBeforeRejection(this, username);
+    const cfg = buildFixtureForProvider(this, 'at-continuous', target, {
+      withConnections: false,
     });
-    const before = await this.requestAs(username, 'GET', '/me/executions');
-    this.executionsByKey.set(
-      'beforeCount',
-      String((before.json as unknown[]).length),
-    );
-    const cfg = buildFixtureForProvider(
-      this,
-      'at-continuous',
-      'docker-oneoff-only',
-      {
-        withConnections: false,
-      },
-    );
     await this.requestAs(username, 'POST', '/me/executions', cfg);
   },
 );
@@ -376,15 +478,23 @@ Then(
   /^the request is rejected with a reason identifying (.+)$/,
   function (this: AcceptanceWorld, rawCause: string) {
     assert.ok(this.lastResponse);
-    assert.ok(
-      this.lastResponse.status >= 400 && this.lastResponse.status < 600,
-      `Expected error status, got ${this.lastResponse.status}: ${this.lastResponse.bodyText}`,
-    );
+    const cause = rawCause.trim().toLowerCase();
+    if (cause === 'provider unsupported') {
+      assert.equal(
+        this.lastResponse.status,
+        501,
+        `Expected 501, got ${this.lastResponse.status}: ${this.lastResponse.bodyText}`,
+      );
+    } else {
+      assert.ok(
+        this.lastResponse.status >= 400 && this.lastResponse.status < 500,
+        `Expected 4xx rejection, got ${this.lastResponse.status}: ${this.lastResponse.bodyText}`,
+      );
+    }
     const detail = (
       (this.lastResponse.json as { detail?: string; title?: string })?.detail ??
       this.lastResponse.bodyText
     ).toLowerCase();
-    const cause = rawCause.trim().toLowerCase();
 
     if (cause === 'invalid configuration') {
       assert.match(detail, /schema|invalid|validation/);
@@ -398,7 +508,6 @@ Then(
       assert.equal(this.lastResponse.status, 409);
       assert.match(detail, /cannot be saved/);
     } else if (cause === 'provider unsupported') {
-      assert.equal(this.lastResponse.status, 501);
       assert.match(detail, /not support/);
     } else if (cause === 'no save script configured') {
       assert.equal(this.lastResponse.status, 422);
@@ -420,13 +529,25 @@ Then(
     const after = await this.requestAs('alice', 'GET', '/me/executions');
     const beforeCount = Number(this.executionsByKey.get('beforeCount') ?? '0');
     assert.equal((after.json as unknown[]).length, beforeCount);
+    const providerBefore = this.executionsByKey.get('providerBefore');
+    assert.ok(providerBefore);
+    if (this.onGitLab) {
+      assert.equal(await latestGitLabPipelineId(), Number(providerBefore));
+    } else {
+      const before = JSON.parse(providerBefore) as string[];
+      const created = listAllExecutionContainerIds().filter(
+        (id) => !before.includes(id),
+      );
+      assert.deepEqual(created, []);
+    }
   },
 );
 
 Given(
   'a valid execution request where the requested environment image does not exist on {string}',
-  function (this: AcceptanceWorld, providerLabel: string) {
-    const provider = this.resolveProviderName(providerLabel);
+  async function (this: AcceptanceWorld, providerLabel: string) {
+    const provider = await ensureProviderReady(this, 'alice', providerLabel);
+    this.selectedProviderName = provider;
     const cfg = buildFixtureForProvider(this, 'at-oneoff-offline', provider, {
       withConnections: false,
     });
@@ -441,58 +562,29 @@ Given(
 
 Given(
   'a valid execution request where the target compute provider is unreachable on {string}',
-  async function (this: AcceptanceWorld, _providerLabel: string) {
-    await this.createProvider('alice', {
-      name: 'docker-unreachable',
-      providerKind: 'docker',
-      config: { url: 'http://127.0.0.1:59998', defaultUser: '1000:1000' },
-    });
+  async function (this: AcceptanceWorld, providerLabel: string) {
+    const unreachableUrl = 'http://127.0.0.1:59998';
+    if (this.resolveProviderName(providerLabel) === 'gitlab-ci') {
+      this.selectedProviderName = 'gitlab-unreachable';
+      await registerGitLabProvider(this, 'alice', this.selectedProviderName, {
+        url: unreachableUrl,
+        token: 'unreachable-provider-token',
+      });
+    } else {
+      this.selectedProviderName = 'docker-unreachable';
+      await this.createProvider('alice', {
+        name: this.selectedProviderName,
+        providerKind: 'docker',
+        config: { url: unreachableUrl, defaultUser: '1000:1000' },
+      });
+    }
     const cfg = buildFixtureForProvider(
       this,
       'at-oneoff-offline',
-      'docker-unreachable',
+      this.selectedProviderName,
       { withConnections: false },
     );
     this.executionsByKey.set('pendingFailureConfig', JSON.stringify(cfg));
-  },
-);
-
-Given(
-  'a valid execution request where {string} on {string}',
-  async function (
-    this: AcceptanceWorld,
-    condition: string,
-    providerLabel: string,
-  ) {
-    const provider = this.resolveProviderName(providerLabel);
-    if (condition.includes('GitLab ref does not exist')) {
-      const gl = requireLiveGitLabEnv();
-      const credId = this.credentialsByUserAndName.get('alice:gitlab-ci-token');
-      assert.ok(credId, 'gitlab-ci-token credential must be registered');
-      await this.createProvider('alice', {
-        name: 'gitlab-ci-bad-ref',
-        providerKind: 'gitlab',
-        isContinuousSupported: false,
-        maxJobDurationSec: 3600,
-        priority: 1,
-        config: {
-          url: gl.url,
-          project: gl.project,
-          branch: 'nonexistent-ref-dtaas-999999',
-          runnerTag: gl.runnerTag,
-        },
-        credentialMetadataId: credId,
-      });
-      const cfg = buildFixtureForProvider(
-        this,
-        'at-oneoff-offline',
-        'gitlab-ci-bad-ref',
-        { withConnections: false },
-      );
-      this.executionsByKey.set('pendingFailureConfig', JSON.stringify(cfg));
-      return;
-    }
-    throw new Error(`Unhandled failure condition: ${condition} (${provider})`);
   },
 );
 
@@ -511,17 +603,23 @@ When(
 
 Then(
   'the execution reaches status {string} with the failure cause recorded',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, expectedStatus: string) {
     assert.ok(this.lastExecutionId);
     const done = await this.waitForExecution(
       'alice',
       this.lastExecutionId,
       (d) => d.status === expectedStatus && d.releaseState !== 'pending',
-      30_000,
+      this.onGitLab ? 60_000 : 30_000,
     );
     assert.equal(done.status, expectedStatus);
     assert.ok(done.outcome !== null);
     assert.ok(done.outcome.reason.length > 0);
+    // The DT never started, so its exit cannot be the cause.
+    assert.ok(
+      !['exited', 'exited_nonzero'].includes(done.outcome.reason),
+      `Expected a start-up failure cause, got ${JSON.stringify(done.outcome)}`,
+    );
   },
 );
 
@@ -535,7 +633,18 @@ Then(
       `/executions/${this.lastExecutionId}`,
     );
     assert.equal(res.status, 200);
-    assert.ok(Array.isArray((res.json as ExecutionDetailsDto).output));
+    const details = res.json as ExecutionDetailsDto;
+    assert.ok(Array.isArray(details.output));
+    if (!this.onGitLab) return;
+    const pipelines = await findGitLabPipelines(details.id, details.createdAt);
+    if (pipelines.length === 0) return;
+    const trace = await gitLabExecuteJobTrace(details.id);
+    const lastLine = trace.trimEnd().split('\n').at(-1) ?? '';
+    const collected = details.output.map((o) => o.content).join('');
+    assert.ok(
+      lastLine !== '' && collected.includes(lastLine),
+      `Expected the collected output to include the job's last line: ${lastLine}`,
+    );
   },
 );
 
@@ -659,10 +768,19 @@ Then(
     const details = await this.waitForExecution(
       'alice',
       this.lastExecutionId,
-      (d) => d.startedRunningAt !== null || d.status === 'completed',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      (d) =>
+        (d.startedRunningAt !== null && d.output.length > 0) ||
+        d.status === 'completed' ||
+        d.status === 'failed',
+      this.onGitLab ? 40_000 : 25_000,
     );
+    assert.notEqual(details.status, 'failed', JSON.stringify(details));
     assert.notEqual(details.startedRunningAt, null);
+    assert.ok(details.output.length > 0, 'Expected collected output chunks');
+    assert.ok(
+      details.output.every((o) => o.source.length > 0),
+      'Every output chunk must be attributed to a source',
+    );
   },
 );
 
@@ -674,17 +792,15 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) => d.status === 'completed' && d.releaseState === 'released',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      this.onGitLab ? 40_000 : 25_000,
     );
     const joined = done.output.map((o) => o.content).join('');
     assert.ok(done.output.length > 0);
     assert.ok(done.output.every((o) => o.source.length > 0));
-    if (this.selectedProviderName !== 'gitlab-ci') {
-      assert.ok(
-        joined.includes('AT_ONEOFF_DONE'),
-        `Missing final line in output: ${joined}`,
-      );
-    }
+    assert.ok(
+      joined.includes('AT_ONEOFF_DONE'),
+      `Missing final line in output: ${joined}`,
+    );
   },
 );
 
@@ -701,9 +817,7 @@ Then(
     assert.ok(
       done.releaseState === 'released' || done.releaseState === 'not_needed',
     );
-    if (this.selectedProviderName !== 'gitlab-ci') {
-      await assertNoExecutionResourcesLeft(this.lastExecutionId);
-    }
+    await assertNoProviderResourcesLeft(this, done);
   },
 );
 
@@ -720,7 +834,7 @@ Then(
     assert.ok(
       done.releaseState === 'released' || done.releaseState === 'not_needed',
     );
-    await assertNoExecutionResourcesLeft(this.lastExecutionId);
+    await assertNoProviderResourcesLeft(this, done);
   },
 );
 
@@ -732,7 +846,7 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) => d.status === expectedStatus && d.releaseState !== 'pending',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      this.onGitLab ? 40_000 : 25_000,
     );
     assert.equal(done.status, expectedStatus);
   },
@@ -740,10 +854,11 @@ Then(
 
 Then(
   'status notifications are published for {string}, {string} and {string}',
+  { timeout: MQTT_NOTIFICATION_TIMEOUT_MS + 5_000 },
   async function (this: AcceptanceWorld, s1: string, s2: string, s3: string) {
     assert.ok(this.lastExecutionId);
     const execId = this.lastExecutionId;
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + MQTT_NOTIFICATION_TIMEOUT_MS;
     const seen = new Set<string>();
     while (Date.now() < deadline) {
       for (const msg of this.mqttEvents) {
@@ -797,13 +912,14 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) => d.status === 'failed' && d.releaseState === 'released',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      this.onGitLab ? 40_000 : 25_000,
     );
     const joined = done.output.map((o) => o.content).join('');
     assert.ok(done.output.length > 0);
-    if (this.selectedProviderName !== 'gitlab-ci') {
-      assert.ok(joined.includes('AT_FAILING_BEFORE_EXIT'));
-    }
+    assert.ok(
+      joined.includes('AT_FAILING_BEFORE_EXIT'),
+      `Missing failure output line: ${joined}`,
+    );
   },
 );
 
@@ -817,7 +933,15 @@ Then(
       (d) => d.status === expectedStatus && d.releaseState !== 'pending',
     );
     assert.equal(done.status, expectedStatus);
-    assert.ok(done.outcome !== null);
+    assert.ok(done.outcome !== null && done.outcome.reason.length > 0);
+    if (done.dtId === 'at-oneoff-failing') {
+      // Its execute script exits with 42; a provider may omit the code but not change it.
+      assert.equal(done.outcome.reason, 'exited_nonzero');
+      assert.ok(
+        done.outcome.exitCode === null || done.outcome.exitCode === 42,
+        `Expected exit code 42 or none, got ${JSON.stringify(done.outcome)}`,
+      );
+    }
   },
 );
 
@@ -899,7 +1023,7 @@ Given(
       expectedStatus === 'completed'
         ? 'at-oneoff-offline'
         : provider === 'gitlab-ci'
-          ? 'at-oneoff-slow'
+          ? 'at-oneoff-long'
           : 'at-continuous';
     const cfg = buildFixtureForProvider(this, dtName, provider, {
       withConnections: false,
@@ -958,8 +1082,36 @@ Then('remaining output is collected', async function (this: AcceptanceWorld) {
   assert.ok(done.output.length > 0);
 });
 
+// A DT that stays running for the whole scenario on the selected provider.
+function activeDt(world: AcceptanceWorld): string {
+  return world.onGitLab ? 'at-oneoff-long' : 'at-continuous';
+}
+
+async function startAndWait(
+  world: AcceptanceWorld,
+  username: string,
+  dtName: string,
+  predicate: (d: ExecutionDetailsDto) => boolean,
+): Promise<string> {
+  const id = await submitExecutionConfig(
+    world,
+    username,
+    buildFixtureForProvider(world, dtName, world.selectedProviderName, {
+      withConnections: false,
+    }),
+  );
+  await world.waitForExecution(
+    username,
+    id,
+    predicate,
+    world.onGitLab ? 60_000 : 30_000,
+  );
+  return id;
+}
+
 Given(
   '{string} started one active execution and one {string} execution of {string}',
+  { timeout: 150_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
@@ -967,65 +1119,20 @@ Given(
     failingDt: string,
   ) {
     await this.ensureUser(username);
-    const activeId = await submitExecutionConfig(
+    const activeId = await startAndWait(
       this,
       username,
-      buildFixtureForProvider(this, 'at-continuous', 'platform-docker'),
-    );
-    await this.waitForExecution(
-      username,
-      activeId,
+      activeDt(this),
       (d) => d.status === 'running',
     );
     this.executionsByKey.set('activeId', activeId);
-
-    const failedId = await submitExecutionConfig(
+    const failedId = await startAndWait(
       this,
       username,
-      buildFixtureForProvider(this, failingDt, 'platform-docker'),
-    );
-    await this.waitForExecution(
-      username,
-      failedId,
+      failingDt,
       (d) => d.status === failedStatus,
     );
     this.executionsByKey.set('endedId', failedId);
-  },
-);
-
-Given(
-  '{string} has one active and one completed execution on {string}',
-  async function (
-    this: AcceptanceWorld,
-    username: string,
-    providerLabel: string,
-  ) {
-    const gl = requireLiveGitLabEnv();
-    void gl;
-    const provider = await ensureProviderReady(this, username, providerLabel);
-    const endedId = await submitExecutionConfig(
-      this,
-      username,
-      buildFixtureForProvider(this, 'at-oneoff', provider, {
-        withConnections: false,
-      }),
-    );
-    await this.waitForExecution(
-      username,
-      endedId,
-      (d) => d.status === 'completed',
-      40_000,
-    );
-    this.executionsByKey.set('endedId', endedId);
-
-    const activeId = await submitExecutionConfig(
-      this,
-      username,
-      buildFixtureForProvider(this, 'at-oneoff', provider, {
-        withConnections: false,
-      }),
-    );
-    this.executionsByKey.set('activeId', activeId);
   },
 );
 
@@ -1062,45 +1169,35 @@ Then(
     const ended = JSON.parse(
       this.executionsByKey.get('inspectedEnded') ?? '{}',
     ) as ExecutionDetailsDto;
-    assert.ok(['starting', 'running', 'completed'].includes(active.status));
-    assert.ok(['failed', 'completed'].includes(ended.status));
-    if (ended.status === 'failed') {
-      assert.ok(ended.outcome !== null);
-    }
+    assert.ok(['starting', 'running'].includes(active.status), active.status);
+    assert.equal(ended.status, 'failed');
+    assert.ok(ended.outcome !== null && ended.outcome.reason.length > 0);
     assert.ok(ended.output.length > 0);
-    assert.ok(ended.output.every((o) => o.source.length > 0));
+    for (const execution of [active, ended]) {
+      assert.ok(execution.output.every((o) => o.source.length > 0));
+    }
   },
 );
 
 Given(
   '{string} has one active execution and one {string} execution',
+  { timeout: 150_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     endedStatus: string,
   ) {
-    const endedId = await submitExecutionConfig(
+    const endedId = await startAndWait(
       this,
       username,
-      buildFixtureForProvider(this, 'at-oneoff-offline', 'platform-docker', {
-        withConnections: false,
-      }),
-    );
-    await this.waitForExecution(
-      username,
-      endedId,
+      'at-oneoff-offline',
       (d) => d.status === endedStatus,
     );
     this.executionsByKey.set('endedId', endedId);
-
-    const activeId = await submitExecutionConfig(
+    const activeId = await startAndWait(
       this,
       username,
-      buildFixtureForProvider(this, 'at-continuous', 'platform-docker'),
-    );
-    await this.waitForExecution(
-      username,
-      activeId,
+      activeDt(this),
       (d) => d.status === 'running',
     );
     this.executionsByKey.set('activeId', activeId);
@@ -1303,15 +1400,24 @@ Then(
 
 Then(
   'the running pipeline is stopped, remaining output is collected and exclusive resources are released',
+  { timeout: GITLAB_SETTLE_TIMEOUT_MS + 10_000 },
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
     const done = await this.waitForExecution(
       'alice',
       this.lastExecutionId,
       (d) => d.status === 'terminated' && d.releaseState === 'released',
-      40_000,
+      GITLAB_SETTLE_TIMEOUT_MS,
     );
     assert.equal(done.releaseState, 'released');
+    await assertGitLabPipelineCanceled(this.lastExecutionId);
+    const trace = await gitLabExecuteJobTrace(this.lastExecutionId);
+    const lastLine = trace.trimEnd().split('\n').at(-1) ?? '';
+    const collected = done.output.map((o) => o.content).join('');
+    assert.ok(
+      lastLine !== '' && collected.includes(lastLine),
+      `Expected the collected output to include the job's last line: ${lastLine}`,
+    );
   },
 );
 
@@ -1353,7 +1459,7 @@ Then(
       'alice',
       this.lastExecutionId,
       (d) => d.status === s2 && d.releaseState !== 'pending',
-      this.selectedProviderName === 'gitlab-ci' ? 40_000 : 25_000,
+      this.onGitLab ? 40_000 : 25_000,
     );
     assert.equal(done.status, s2);
   },
@@ -1397,61 +1503,52 @@ Then(
 
 Given(
   '{string} has an execution with status {string}',
+  { timeout: GITLAB_SETTLE_TIMEOUT_MS + 60_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     targetStatus: string,
   ) {
     await this.ensureUser(username);
-    if (targetStatus === 'completed') {
-      const id = await submitExecutionConfig(
+    if (targetStatus === 'completed' || targetStatus === 'failed') {
+      const dtName =
+        targetStatus === 'completed'
+          ? 'at-oneoff-offline'
+          : 'at-oneoff-failing';
+      await startAndWait(
         this,
         username,
-        buildFixtureForProvider(this, 'at-oneoff-offline', 'platform-docker', {
-          withConnections: false,
-        }),
+        dtName,
+        (d) => d.status === targetStatus,
       );
-      await this.waitForExecution(
-        username,
-        id,
-        (d) => d.status === 'completed',
-      );
-      return;
-    }
-    if (targetStatus === 'failed') {
-      const id = await submitExecutionConfig(
-        this,
-        username,
-        buildFixtureForProvider(this, 'at-oneoff-failing', 'platform-docker', {
-          withConnections: false,
-        }),
-      );
-      await this.waitForExecution(username, id, (d) => d.status === 'failed');
       return;
     }
     if (targetStatus === 'terminated') {
-      const id = await submitExecutionConfig(
+      const id = await startAndWait(
         this,
         username,
-        buildFixtureForProvider(this, 'at-continuous', 'platform-docker'),
+        activeDt(this),
+        (d) => d.status === 'running',
       );
-      await this.waitForExecution(username, id, (d) => d.status === 'running');
       await this.requestAs(username, 'POST', `/executions/${id}/terminate`);
       await this.waitForExecution(
         username,
         id,
         (d) => d.status === 'terminated',
+        this.onGitLab ? GITLAB_SETTLE_TIMEOUT_MS : 30_000,
       );
       return;
     }
     if (targetStatus === 'terminating') {
-      const id = await submitExecutionConfig(
+      if (!this.onGitLab) this.selectedProviderName = 'platform-docker-tls';
+      const id = await startAndWait(
         this,
         username,
-        buildFixtureForProvider(this, 'at-continuous', 'platform-docker-tls'),
+        activeDt(this),
+        (d) => d.status === 'running',
       );
-      await this.waitForExecution(username, id, (d) => d.status === 'running');
-      this.disconnectDockerTls();
+      if (this.onGitLab) interruptGitLab(this);
+      else this.disconnectDockerTls();
       const firstTerm = await this.requestAs(
         username,
         'POST',

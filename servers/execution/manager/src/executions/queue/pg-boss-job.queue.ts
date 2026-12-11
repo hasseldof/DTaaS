@@ -298,17 +298,25 @@ export default class PgBossJobQueue
       }
     });
 
-    await boss.work<QueuedExecutionEvent>(QUEUE_EVENT, async (jobs) => {
-      for (const job of jobs) {
-        await handlers.onEvent(hydrateEventFromQueue(job.data));
-      }
-    });
+    await boss.work<QueuedExecutionEvent>(
+      QUEUE_EVENT,
+      { batchSize: 50, pollingIntervalSeconds: 0.5, burstWhenBatchFull: true },
+      async (jobs) => {
+        for (const job of jobs) {
+          await handlers.onEvent(hydrateEventFromQueue(job.data));
+        }
+      },
+    );
 
-    await boss.work<GrantRevokeJobPayload>(QUEUE_GRANT_REVOKE, async (jobs) => {
-      for (const job of jobs) {
-        await handlers.onGrantRevoke(job.data);
-      }
-    });
+    await boss.work<GrantRevokeJobPayload>(
+      QUEUE_GRANT_REVOKE,
+      { batchSize: 20, pollingIntervalSeconds: 0.5, burstWhenBatchFull: true },
+      async (jobs) => {
+        for (const job of jobs) {
+          await handlers.onGrantRevoke(job.data);
+        }
+      },
+    );
   }
 
   async onModuleDestroy(): Promise<void> {

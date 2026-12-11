@@ -4,5 +4,5 @@ export default {
     'dist/test/acceptance/support/**/*.js',
     'dist/test/acceptance/steps/**/*.js',
   ],
-  format: ['progress-bar', 'summary'],
+  format: ['summary'],
 };

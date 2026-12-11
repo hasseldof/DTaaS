@@ -4,3 +4,4 @@ dist/
 src.svg
 test.svg
 config/execution-manager.yaml
+poc/scripts/config.env

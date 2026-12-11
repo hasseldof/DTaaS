@@ -4,6 +4,11 @@ import {
   type DtFixtureOptions,
 } from '../fixtures/dt-fixtures.js';
 import {
+  assertNoGitLabResourcesLeft,
+  GITLAB_RELAY_PROVIDER,
+  startGitLabRelay,
+} from './gitlab-relay.js';
+import {
   listExecutionContainerIds,
   listExecutionNetworkIds,
   requireLiveGitLabEnv,
@@ -47,31 +52,47 @@ export async function ensureProviderReady(
   providerLabel: string,
 ): Promise<string> {
   const resolved = world.resolveProviderName(providerLabel);
-  if (resolved === 'gitlab-ci') {
-    const gl = requireLiveGitLabEnv();
-    const credId = await world.createCredential(username, {
-      name: 'gitlab-ci-token',
-      domain: 'compute_provider',
-      host: new URL(gl.url).host,
-      payload: { kind: 'token', token: gl.token },
-    });
-    await world.createProvider(username, {
-      name: 'gitlab-ci',
-      providerKind: 'gitlab',
-      isContinuousSupported: false,
-      maxJobDurationSec: 3600,
-      priority: 10,
-      config: {
-        url: gl.url,
-        project: gl.project,
-        branch: gl.branch,
-        runnerTag: gl.runnerTag,
-      },
-      credentialMetadataId: credId,
-    });
-    return 'gitlab-ci';
-  }
-  return resolved;
+  if (resolved !== 'gitlab-ci' && resolved !== GITLAB_RELAY_PROVIDER)
+    return resolved;
+  await registerGitLabProvider(world, username, 'gitlab-ci', {
+    viaRelay: resolved === GITLAB_RELAY_PROVIDER,
+  });
+  return 'gitlab-ci';
+}
+
+export async function registerGitLabProvider(
+  world: AcceptanceWorld,
+  username: string,
+  name: string,
+  options: {
+    readonly viaRelay?: boolean;
+    readonly url?: string;
+    readonly token?: string;
+    readonly credentialName?: string;
+  } = {},
+): Promise<string> {
+  const gl = requireLiveGitLabEnv();
+  const url = options.url ?? (options.viaRelay ? startGitLabRelay() : gl.url);
+  const credentialMetadataId = await world.createCredential(username, {
+    name: options.credentialName ?? `${name}-token`,
+    domain: 'compute_provider',
+    host: new URL(url).host,
+    payload: { kind: 'token', token: options.token ?? gl.token },
+  });
+  return world.createProvider(username, {
+    name,
+    providerKind: 'gitlab',
+    isContinuousSupported: false,
+    maxJobDurationSec: 3600,
+    priority: 10,
+    config: {
+      url,
+      project: gl.project,
+      branch: gl.branch,
+      ...(gl.runnerTag ? { runnerTag: gl.runnerTag } : {}),
+    },
+    credentialMetadataId,
+  });
 }
 
 export function buildFixtureForProvider(
@@ -88,9 +109,11 @@ export function buildFixtureForProvider(
     'ceCredName' in overrides ? overrides.ceCredName : 'alice-ce-cred';
   const resolvedCptCred =
     'cptCredName' in overrides ? overrides.cptCredName : 'alice-cpt-cred';
-  return buildDtConfig(dtName, {
+  const options: DtFixtureOptions = {
     stubBaseUrl: world.getStubBaseUrl(),
     providerName,
+    // GitLab cannot enforce resource limits, so Ci requests none there.
+    resourceLimits: !(providerName && world.isGitLabProvider(providerName)),
     ...(useCreds
       ? {
           ...(resolvedDataCred ? { dataCredName: resolvedDataCred } : {}),
@@ -99,6 +122,16 @@ export function buildFixtureForProvider(
         }
       : {}),
     ...overrides,
+  };
+  const named = (name: string | undefined) =>
+    name === undefined ? undefined : world.actualName(name);
+  return buildDtConfig(dtName, {
+    ...options,
+    providerName: named(options.providerName),
+    dataCredName: named(options.dataCredName),
+    ceCredName: named(options.ceCredName),
+    cptCredName: named(options.cptCredName),
+    gitCredName: named(options.gitCredName),
   });
 }
 
@@ -140,4 +173,15 @@ export async function assertNoExecutionResourcesLeft(
       listExecutionContainerIds(executionId),
     )} networks=${JSON.stringify(listExecutionNetworkIds(executionId))}`,
   );
+}
+
+export async function assertNoProviderResourcesLeft(
+  world: AcceptanceWorld,
+  execution: { readonly id: string; readonly createdAt: string },
+): Promise<void> {
+  if (world.onGitLab) {
+    await assertNoGitLabResourcesLeft(execution.id, execution.createdAt);
+  } else {
+    await assertNoExecutionResourcesLeft(execution.id);
+  }
 }

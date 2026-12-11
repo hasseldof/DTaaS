@@ -4,17 +4,22 @@ import type { ExecutionDetailsDto } from '../../../src/executions/index.js';
 import {
   assertNoExecutionResourcesLeft,
   buildFixtureForProvider,
+  ensureProviderReady,
+  registerGitLabProvider,
   submitExecutionConfig,
 } from '../support/execution-helpers.js';
 import {
+  clearStubEvents,
   COMPOSE_NETWORK_CONTROL,
   DOCKER_TLS_CONTAINER,
   EM_CONTAINER,
   fetchExpiredKeycloakToken,
   getPublishedPorts,
+  getStubEvents,
   inspectControlPlaneIp,
   inspectExecutionContainer,
   makeTamperedJwt,
+  MQTT_NOTIFICATION_TIMEOUT_MS,
   OPENBAO_CONTAINER,
   POSTGRES_CONTAINER,
   queryPostgresText,
@@ -103,20 +108,30 @@ Then(
 
 Given(
   '{string} owns an active execution on {string}',
+  { timeout: 75_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     providerLabel: string,
   ) {
-    const provider = this.resolveProviderName(providerLabel);
+    const provider = await ensureProviderReady(this, username, providerLabel);
+    this.selectedProviderName = provider;
     const id = await submitExecutionConfig(
       this,
       username,
-      buildFixtureForProvider(this, 'at-continuous', provider, {
-        withConnections: false,
-      }),
+      buildFixtureForProvider(
+        this,
+        this.onGitLab ? 'at-oneoff-long' : 'at-continuous',
+        provider,
+        { withConnections: false },
+      ),
     );
-    await this.waitForExecution(username, id, (d) => d.status === 'running');
+    await this.waitForExecution(
+      username,
+      id,
+      (d) => d.status === 'running',
+      this.onGitLab ? 60_000 : 30_000,
+    );
   },
 );
 
@@ -186,11 +201,44 @@ When(
   async function (this: AcceptanceWorld, actor: string, resourceName: string) {
     const credId = this.credentialsByUserAndName.get(`alice:${resourceName}`);
     if (credId) {
-      await this.requestAs(actor, 'GET', `/credentials/${credId}`);
+      const getRes = await this.requestAs(
+        actor,
+        'GET',
+        `/credentials/${credId}`,
+      );
+      assert.ok(
+        getRes.status === 403 || getRes.status === 404,
+        `Expected 403/404 viewing other user's credential, got ${getRes.status}`,
+      );
+      assert.equal(getRes.bodyText.includes('alice-private-secret-nf5'), false);
+      const listRes = await this.requestAs(actor, 'GET', '/me/credentials');
+      assert.equal(listRes.status, 200);
+      assert.equal(
+        (listRes.json as Array<{ id: string }>).some((c) => c.id === credId),
+        false,
+      );
+      await this.requestAs(actor, 'PUT', `/credentials/${credId}/secret`, {
+        payload: { kind: 'token', token: 'bob-hijacked-secret' },
+      });
       return;
     }
     const provId = this.providersByUserAndName.get(`alice:${resourceName}`);
     assert.ok(provId);
+    const getRes = await this.requestAs(
+      actor,
+      'GET',
+      `/compute-providers/${provId}`,
+    );
+    assert.ok(
+      getRes.status === 403 || getRes.status === 404,
+      `Expected 403/404 viewing other user's provider, got ${getRes.status}`,
+    );
+    const listRes = await this.requestAs(actor, 'GET', '/compute-providers');
+    assert.equal(listRes.status, 200);
+    assert.equal(
+      (listRes.json as Array<{ id: string }>).some((p) => p.id === provId),
+      false,
+    );
     await this.requestAs(actor, 'PATCH', `/compute-providers/${provId}`, {
       displayName: 'hijacked',
     });
@@ -303,6 +351,7 @@ Then(
 
 Given(
   '{string} has registered recognisable test credentials and run an execution using them',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, username: string) {
     await this.ensureUser(username);
     const stubHostPort = new URL(this.getStubBaseUrl()).host;
@@ -314,16 +363,22 @@ Given(
       payload: { kind: 'token', token: secret },
     });
     await setStubAuthPolicy('ce', secret);
-    const cfg = buildFixtureForProvider(this, 'at-oneoff', 'platform-docker', {
-      ceCredName: 'nf7-secret',
-      dataCredName: undefined,
-      cptCredName: undefined,
-    });
+    const cfg = buildFixtureForProvider(
+      this,
+      'at-oneoff',
+      this.selectedProviderName,
+      {
+        ceCredName: 'nf7-secret',
+        dataCredName: undefined,
+        cptCredName: undefined,
+      },
+    );
     const execId = await submitExecutionConfig(this, username, cfg);
     await this.waitForExecution(
       username,
       execId,
       (d) => d.status === 'completed' && d.releaseState === 'released',
+      this.onGitLab ? 60_000 : 30_000,
     );
   },
 );
@@ -331,20 +386,42 @@ Given(
 When(
   "the ExecMS's persistent data store is inspected directly",
   function (this: AcceptanceWorld) {
-    const dumps = [
-      queryPostgresText(
+    // Inspect every table across all three databases except public.execution_output
+    // (explicitly excluded by NF7 as untrusted DT output).
+    const queries: ReadonlyArray<readonly [string, string]> = [
+      [
         'execms_credentials',
-        'SELECT row_to_json(t) FROM (SELECT credential_metadata_id, name, owner_id, domain, secret_ref FROM credential_metadata) t',
-      ),
-      queryPostgresText(
+        'SELECT row_to_json(t) FROM public.credential_metadata t',
+      ],
+      [
+        'execms_credentials',
+        'SELECT row_to_json(t) FROM public.execution_grant t',
+      ],
+      [
+        'execms_credentials',
+        'SELECT row_to_json(t) FROM public.execution_grant_binding t',
+      ],
+      ['execms_credentials', 'SELECT row_to_json(t) FROM pgboss.job t'],
+      ['execms_executions', 'SELECT row_to_json(t) FROM public.execution t'],
+      [
         'execms_executions',
-        'SELECT row_to_json(t) FROM (SELECT execution_id, dt_id, dt_config, compute_provider_snapshot FROM execution) t',
-      ),
-      queryPostgresText(
+        'SELECT row_to_json(t) FROM public.execution_action t',
+      ],
+      [
+        'execms_executions',
+        'SELECT row_to_json(t) FROM public.execution_observation t',
+      ],
+      [
+        'execms_executions',
+        'SELECT row_to_json(t) FROM public.execution_resource t',
+      ],
+      ['execms_executions', 'SELECT row_to_json(t) FROM pgboss.job t'],
+      [
         'execms_providers',
-        'SELECT row_to_json(t) FROM (SELECT compute_provider_id, name, config FROM compute_provider) t',
-      ),
+        'SELECT row_to_json(t) FROM public.compute_provider t',
+      ],
     ];
+    const dumps = queries.map(([db, sql]) => queryPostgresText(db, sql));
     this.executionsByKey.set('pgInspectionDump', dumps.join('\n'));
   },
 );
@@ -360,6 +437,10 @@ Then(
 Then(
   'none of the recognisable credential secret values appear in any ExecMS record outside collected DT output',
   function (this: AcceptanceWorld) {
+    assert.ok(
+      this.registeredSecrets.length > 0,
+      'Expected at least one tracked secret for NF7 scan',
+    );
     const dump = this.executionsByKey.get('pgInspectionDump') ?? '';
     for (const secret of this.registeredSecrets) {
       assert.equal(dump.includes(secret), false, `Secret leaked into PG dump!`);
@@ -384,10 +465,51 @@ Given(
 
 When(
   '{string} performs credential CRUD, provider CRUD, execution start\\/query\\/list, and triggers a failed asset-store or provider authentication error',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, username: string) {
+    const credId = this.credentialsByUserAndName.get(
+      `${username}:nf8-git-secret`,
+    );
+    assert.ok(credId);
+    const rotatedSecret = 'NF8_ROTATED_GIT_SECRET_ABC987';
+    this.trackSecret(rotatedSecret);
+
+    // Credential CRUD (list + rotate; create happened in Given)
     await this.requestAs(username, 'GET', '/me/credentials');
+    const rotRes = await this.requestAs(
+      username,
+      'PUT',
+      `/credentials/${credId}/secret`,
+      { payload: { kind: 'token', token: rotatedSecret } },
+    );
+    assert.equal(rotRes.status, 200);
+
+    // Provider CRUD (create + list + patch + delete)
+    const provId = await this.createProvider(username, {
+      name: 'nf8-temp-provider',
+      providerKind: 'docker',
+      config: {
+        url: 'http://docker-socket-proxy:2375',
+        defaultUser: '1000:1000',
+      },
+    });
     await this.requestAs(username, 'GET', '/compute-providers');
-    const cfg = buildFixtureForProvider(
+    const patchRes = await this.requestAs(
+      username,
+      'PATCH',
+      `/compute-providers/${provId}`,
+      { displayName: 'NF8 Updated Provider' },
+    );
+    assert.equal(patchRes.status, 200);
+    const delRes = await this.requestAs(
+      username,
+      'DELETE',
+      `/compute-providers/${provId}`,
+    );
+    assert.equal(delRes.status, 204);
+
+    // Execution start that GitLab or the asset store refuses with 401
+    let cfg = buildFixtureForProvider(
       this,
       'at-git-private',
       'platform-docker',
@@ -396,11 +518,24 @@ When(
         gitCredName: 'nf8-git-secret',
       },
     );
+    if (this.onGitLab) {
+      await registerGitLabProvider(this, username, 'nf8-gitlab', {
+        token: 'NF8_BAD_GITLAB_TOKEN_QRS456',
+      });
+      cfg = buildFixtureForProvider(this, 'at-oneoff-offline', 'nf8-gitlab', {
+        withConnections: false,
+      });
+    }
     const execId = await submitExecutionConfig(this, username, cfg);
-    await this.waitForExecution(
+    const failed = await this.waitForExecution(
       username,
       execId,
-      (d) => d.status === 'failed' && d.releaseState === 'released',
+      (d) => d.status === 'failed' && d.releaseState !== 'pending',
+      this.onGitLab ? 60_000 : 30_000,
+    );
+    assert.ok(
+      failed.outcome !== null && failed.outcome.reason.length > 0,
+      `Expected recorded failure cause on NF8 auth failure: ${JSON.stringify(failed)}`,
     );
     await this.requestAs(username, 'GET', `/executions/${execId}`);
     await this.requestAs(username, 'GET', '/me/executions');
@@ -409,7 +544,24 @@ When(
 
 Then(
   'none of the recognisable credential secret values appear in any ExecMS-generated REST response, error detail or MQTT status notification',
-  function (this: AcceptanceWorld) {
+  { timeout: MQTT_NOTIFICATION_TIMEOUT_MS + 5_000 },
+  async function (this: AcceptanceWorld) {
+    assert.ok(
+      this.registeredSecrets.length >= 2,
+      'Expected initial and rotated secrets to be scanned for NF8',
+    );
+    // The failed notification carries the authentication error's detail.
+    const deadline = Date.now() + MQTT_NOTIFICATION_TIMEOUT_MS;
+    const failedNotified = () =>
+      this.mqttEvents.some(
+        (m) =>
+          m.event.executionId === this.lastExecutionId &&
+          m.event.status === 'failed',
+      );
+    while (!failedNotified() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(failedNotified(), 'Expected the failed MQTT notification');
     const logs = readContainerLogs(EM_CONTAINER);
     const httpText = this.capturedResponses.map((r) => r.bodyText).join('\n');
     const mqttText = JSON.stringify(this.mqttEvents);
@@ -488,6 +640,8 @@ When(
     dtName: string,
     providerLabel: string,
   ) {
+    await setStubAuthPolicy('git-private', 'ALLOWED_STORE_SECRET_111');
+    await clearStubEvents();
     const effectiveProvider =
       dtName === 'probe-creds' && providerLabel === 'docker-local'
         ? 'platform-docker-tls'
@@ -510,6 +664,11 @@ Then(
   'only the declared credentials are present inside the execution environment',
   async function (this: AcceptanceWorld) {
     assert.ok(this.lastExecutionId);
+    const events = await getStubEvents();
+    assert.ok(
+      events.some((e) => e.target === 'git:at-private' && e.authHeaderPresent),
+      `Expected store-allowed to authenticate private git staging: ${JSON.stringify(events)}`,
+    );
     const res = await this.requestAs(
       'alice',
       'GET',
@@ -522,6 +681,7 @@ Then(
       output.includes('PROBE_CREDS_OK'),
       `Missing PROBE_CREDS_OK: ${output}`,
     );
+    assert.ok(output.includes('PROBE_CREDS_ENV='));
     assert.ok(output.includes('ALLOWED_SVC_SECRET_222'));
     assert.ok(output.includes('ALLOWED_PT_SECRET_333'));
     assert.equal(output.includes('ALLOWED_STORE_SECRET_111'), false);

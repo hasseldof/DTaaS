@@ -1,0 +1,121 @@
+# Real DTaaS example (dtaas/dt/*/v1alpha1)
+# Upstream DT: INTO-CPS-Association/DTaaS-examples (branch: devops) — shm
+#
+# Runs upstream `digital_twins/shm/lifecycle/sysid_print` unmodified on GitLab CI by default
+# (`user:my-gitlab`), or pass `--provider platform:platform-docker` to run-dt.mjs.
+schema: dtaas/dt/manifest/v1alpha1
+id: shm
+version: "0.6.1"
+mode: one_off
+workingDir: /dt
+lifecycle:
+  execute:
+    - /bin/bash
+    - /dt/lifecycle/sysid_print
+---
+schema: dtaas/dt/asset/v1alpha1
+name: shm-dt
+mode: stage
+targetPath: /dt
+source:
+  type: git
+  uri: https://github.com/INTO-CPS-Association/DTaaS-examples.git
+  branch: devops
+  subpath: digital_twins/shm
+---
+schema: dtaas/dt/asset/v1alpha1
+name: shm-replay-config
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    replay.json: |
+      {
+        "MQTT": {
+          "host": "test.mosquitto.org",
+          "port": 1883,
+          "userId": "",
+          "password": "",
+          "ClientID": "ReplaySubscriber",
+          "QoS": 1,
+          "TopicsToSubscribe": {
+            "shm/1/acc/raw/data": "acc1",
+            "shm/1/acc/raw/metadata": "metadata1",
+            "shm/2/acc/raw/data": "acc2",
+            "shm/3/acc/raw/data": "acc3",
+            "shm/4/acc/raw/data": "acc4"
+          },
+          "TopicsToPublish": {
+            "acc1": "cpsens/recorded/1/data",
+            "metadata1": "cpsens/recorded/1/metadata",
+            "acc2": "cpsens/recorded/2/data",
+            "acc3": "cpsens/recorded/3/data",
+            "acc4": "cpsens/recorded/4/data"
+          }
+        },
+        "sysid": {
+          "host": "test.mosquitto.org",
+          "port": 1883,
+          "userId": "",
+          "password": "",
+          "ClientID": "NOT_NEEDED",
+          "QoS": 1,
+          "MetadataToSubscribe": ["cpsens/recorded/1/metadata"],
+          "TopicsToSubscribe": [
+            "cpsens/recorded/1/data",
+            "cpsens/recorded/2/data",
+            "cpsens/recorded/3/data",
+            "cpsens/recorded/4/data"
+          ],
+          "TopicsToPublish": ["cpsens/recorded/sysid/data"]
+        },
+        "mode_cluster": {
+          "host": "test.mosquitto.org",
+          "port": 1883,
+          "userId": "",
+          "password": "",
+          "ClientID": "NOT_NEEDED",
+          "QoS": 2,
+          "TopicsToSubscribe": ["cpsens/recorded/sysid/data"],
+          "TopicsToPublish": ["cpsens/recorded/mode_cluster/data"]
+        },
+        "model_update": {
+          "host": "test.mosquitto.org",
+          "port": 1883,
+          "userId": "",
+          "password": "",
+          "ClientID": "NOT_NEEDED",
+          "QoS": 2,
+          "TopicsToSubscribe": ["cpsens/recorded/mode_cluster/data"],
+          "TopicsToPublish": ["cpsens/recorded/model_update/data"]
+        }
+      }
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: user
+  name: my-gitlab
+image: python:3.12
+os: linux
+arch: amd64
+resources:
+  cpuCores: 2
+  memoryMb: 1024
+  pidsLimit: 256
+timeouts:
+  stagingSec: 180
+  maxRuntimeSec: 300
+---
+schema: dtaas/dt/external-service/v1alpha1
+name: mqtt-broker
+endpoint: mqtt://test.mosquitto.org:1883
+---
+schema: dtaas/dt/physical-twin/v1alpha1
+name: cantilever-beam
+connections:
+  - via: mqtt-broker
+parameters:
+  topics:
+    - cpsens/recorded/1/metadata
+    - cpsens/recorded/1/data

@@ -2,3 +2,5 @@
 **/dist
 **/coverage
 servers/execution/manager/config/execution-manager.yaml
+servers/execution/manager/poc/scripts/.env
+servers/execution/manager/poc/scripts/config.env

@@ -164,8 +164,9 @@ describe('Execution domain lifecycle, timeouts & reconciliation matrix', () => {
     };
 
     expect(resolveActionTimeoutSec(dockerExec, 'stop', settings)).toBe(25);
-    expect(resolveActionTimeoutSec(gitlabExec, 'stop', settings)).toBe(15);
-    expect(resolveActionTimeoutSec(gitlabExec, 'release', settings)).toBe(30);
+    expect(resolveActionTimeoutSec(gitlabExec, 'stop', settings)).toBe(45);
+    expect(resolveActionTimeoutSec(dockerExec, 'release', settings)).toBe(30);
+    expect(resolveActionTimeoutSec(gitlabExec, 'release', settings)).toBe(45);
     expect(resolveActionTimeoutSec(dockerExec, 'provision', settings)).toBe(60);
   });
 

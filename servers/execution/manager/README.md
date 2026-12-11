@@ -5,7 +5,7 @@ The Execution Manager (ExecMS) is the DTaaS microservice responsible for running
 ## Architecture Overview
 
 - **Three isolated PostgreSQL databases** (`execms_executions`, `execms_credentials`, `execms_providers`) managed via `pg-boss` worker queues and transactional outbox publishing (`SKIP LOCKED`).
-- **Credentials & secrets registry** backed by OpenBao (AppRole authentication, KV v2) or an in-memory store (`storeKind: memory` for testing). Plaintext secrets are never stored in PostgreSQL, execution snapshots, REST responses, or logs; containers receive runtime connections exclusively via a `0600` tmpfs file (`/run/dt-runtime/connections.json`).
+- **Credentials & secrets registry** backed by OpenBao (AppRole authentication, KV v2) or an in-memory store (`storeKind: memory` for testing). Plaintext secrets are never stored in PostgreSQL, execution snapshots, REST responses, or logs; containers receive runtime connections exclusively via a `0600` tmpfs file (`/run/dt-runtime/runtime-config.json`).
 - **Compute-provider registry & placement** supporting platform-configured YAML providers and user-registered Docker (`http`, `https` mTLS, `tcp`) and GitLab CI providers.
 - **`v1alpha1` DT configuration interpreter** accepting a multi-document YAML stream or a JSON array of part documents (`manifest`, `asset`, `infrastructure`, `external-service`, `physical-twin`) with staged assets (`git` and `inline`), linked data, external services, physical twins, resource limits, and lifecycle commands (`execute`, `save`, `terminate`).
 - **OIDC JWT bearer authentication** (`jose` against configurable JWKS URI / issuer / audience, or `mode: dev`) and owner-only authorization policies.

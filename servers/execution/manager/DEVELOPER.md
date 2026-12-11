@@ -20,7 +20,7 @@ Requires Docker with `poc/compose.poc.yml` + the dev-ports override so PostgreSQ
 
 ```bash
 docker compose -f poc/compose.poc.yml -f poc/compose.dev-ports.yml up -d --build --wait
-RUN_LIVE_INTEGRATION=1 npm run test:integration
+npm run test:integration
 docker compose -f poc/compose.poc.yml -f poc/compose.dev-ports.yml down -v --remove-orphans
 ```
 
@@ -30,20 +30,21 @@ Acceptance suites execute against the isolated PoC Compose stack (`poc/compose.p
 
 ```bash
 docker compose -f poc/compose.poc.yml up -d --build --wait
-npm run test:acceptance -- --tags "not @gitlab"
+npm run test:acceptance:local
 docker compose -f poc/compose.poc.yml down -v --remove-orphans
 ```
 
-To also run the live `@gitlab` scenarios against a real GitLab instance and runner, export:
+Run the live GitLab acceptance scenarios with the same `GITLAB_*` settings used by the PoC scripts:
 
 ```bash
-export ACCEPTANCE_GITLAB_URL=https://gitlab.example.org
-export ACCEPTANCE_GITLAB_PROJECT=group/dtaas-project
-export ACCEPTANCE_GITLAB_TOKEN=<api-token>
-export ACCEPTANCE_GITLAB_BRANCH=main       # optional (default: main)
-export ACCEPTANCE_GITLAB_RUNNER_TAG=docker # optional (default: docker)
-npm run test:acceptance
+npm run test:acceptance:gitlab
 ```
+
+The command reads `poc/scripts/.env` and `poc/scripts/config.env`. Explicit `ACCEPTANCE_GITLAB_URL`, `ACCEPTANCE_GITLAB_PROJECT`, `ACCEPTANCE_GITLAB_TOKEN`, `ACCEPTANCE_GITLAB_BRANCH`, and `ACCEPTANCE_GITLAB_RUNNER_TAG` take precedence. An explicitly empty runner tag selects untagged jobs.
+
+To select only the GitLab examples for `NF14` and `NF15`, run `npm run test:acceptance:gitlab -- --tags '(@NF14 or @NF15)'`.
+
+The GitLab examples for `NF14` and `NF15` share a test relay that the suite starts and disconnects to interrupt ExecMS access to the GitLab API.
 
 ## Module Structure (`src/`)
 
@@ -56,7 +57,7 @@ npm run test:acceptance
 - `provider-registry/` — Compute-provider metadata repository, placement evaluator, YAML boot loader.
 - `bootstrap/` — Ordered startup sync for platform credentials & compute providers.
 - `assets/` — Asset stager (`git` + `inline` stores) building tar archives without leaking secrets.
-- `provider-adapters/` — `DockerComputeProviderAdapter` (socket proxy & mTLS, tmpfs RAM-only `/run/dt-runtime` bundle) and `GitLabComputeProviderAdapter` (parent-child pipeline bridge, `DTAAS_RUNTIME_CONFIG` file variable).
+- `provider-adapters/` — `DockerComputeProviderAdapter` (socket proxy & mTLS, tmpfs RAM-only `/run/dt-runtime` bundle) and `GitLabComputeProviderAdapter` (single-job pipeline trigger with `DTAAS_JOB_SPEC` & `DTAAS_RUNTIME_CONFIG` file variables).
 - `mqtt/` — Resilient MQTT 3.1.1 client adapter and status notification publisher.
 - `executions/` — REST controller, scheduler and reconciliation service, pure lifecycle and reconciliation rules (`domain/`), `pg-boss` job worker, action and observation task services, and PostgreSQL unit of work.
 - `openapi/` & `health/` — OpenAPI 3.1 generator and liveness/readiness probes.

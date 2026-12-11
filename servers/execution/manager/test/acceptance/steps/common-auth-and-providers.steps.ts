@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { Given, Then, When } from '@cucumber/cucumber';
+import type { ExecutionDetailsDto } from '../../../src/executions/index.js';
+import type { DtConfigPayload } from '../fixtures/dt-fixtures.js';
 import {
-  assertNoExecutionResourcesLeft,
+  assertNoProviderResourcesLeft,
   buildFixtureForProvider,
   ensureProviderReady,
+  registerGitLabProvider,
   setupStandardUserCredentials,
   submitExecutionConfig,
 } from '../support/execution-helpers.js';
@@ -89,7 +92,7 @@ Then(
     const res = await this.requestAs(username, 'GET', '/me/credentials');
     assert.equal(res.status, 200);
     const list = res.json as Array<{ name: string; secret?: unknown }>;
-    const match = list.find((c) => c.name === credName);
+    const match = list.find((c) => c.name === this.actualName(credName));
     assert.ok(match, `Expected credential ${credName} in list`);
     assert.equal(match.secret, undefined);
     assert.ok(!res.bodyText.includes('wrong-initial-token-999'));
@@ -195,7 +198,7 @@ Then(
     assert.equal(res.status, 200);
     const list = res.json as Array<{ name: string }>;
     assert.equal(
-      list.some((c) => c.name === credName),
+      list.some((c) => c.name === this.actualName(credName)),
       false,
     );
   },
@@ -237,7 +240,7 @@ Then(
     const res = await this.requestAs('alice', 'GET', '/compute-providers');
     assert.equal(res.status, 200);
     const names = (res.json as Array<{ name: string }>).map((p) => p.name);
-    assert.ok(names.includes(userProv));
+    assert.ok(names.includes(this.actualName(userProv)));
     assert.ok(names.includes(platformProv));
   },
 );
@@ -300,7 +303,7 @@ Then(
     const res = await this.requestAs('alice', 'GET', '/compute-providers');
     assert.equal(res.status, 200);
     const names = (res.json as Array<{ name: string }>).map((p) => p.name);
-    assert.equal(names.includes(providerName), false);
+    assert.equal(names.includes(this.actualName(providerName)), false);
   },
 );
 
@@ -316,11 +319,15 @@ When(
 When(
   '{string} submits an update or removal targeting an unknown credential',
   async function (this: AcceptanceWorld, username: string) {
-    await this.requestAs(
+    const unknownId = '01930000-0000-7000-8000-000000000999';
+    const updateRes = await this.requestAs(
       username,
-      'DELETE',
-      '/credentials/01930000-0000-7000-8000-000000000999',
+      'PUT',
+      `/credentials/${unknownId}/secret`,
+      { payload: { kind: 'token', token: 'does-not-matter' } },
     );
+    assert.equal(updateRes.status, 404, updateRes.bodyText);
+    await this.requestAs(username, 'DELETE', `/credentials/${unknownId}`);
   },
 );
 
@@ -353,11 +360,15 @@ When(
 When(
   '{string} submits an update or removal targeting an unknown compute provider',
   async function (this: AcceptanceWorld, username: string) {
-    await this.requestAs(
+    const unknownId = '01930000-0000-7000-8000-000000000999';
+    const patchRes = await this.requestAs(
       username,
-      'DELETE',
-      '/compute-providers/01930000-0000-7000-8000-000000000999',
+      'PATCH',
+      `/compute-providers/${unknownId}`,
+      { displayName: 'nope' },
     );
+    assert.equal(patchRes.status, 404, patchRes.bodyText);
+    await this.requestAs(username, 'DELETE', `/compute-providers/${unknownId}`);
   },
 );
 
@@ -371,6 +382,13 @@ When(
     );
     const platform = (listRes.json as Array<{ id: string }>)[0];
     assert.ok(platform);
+    const patchRes = await this.requestAs(
+      username,
+      'PATCH',
+      `/compute-providers/${platform.id}`,
+      { displayName: 'nope' },
+    );
+    assert.equal(patchRes.status, 403, patchRes.bodyText);
     await this.requestAs(
       username,
       'DELETE',
@@ -381,11 +399,18 @@ When(
 
 Given(
   '{string} has an active execution running on her registered compute provider {string}',
+  { timeout: 75_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     providerName: string,
   ) {
+    if (providerName.includes('gitlab')) {
+      await registerGitLabProvider(this, username, providerName);
+      this.selectedProviderName = providerName;
+      await startRunning(this, username, 'at-oneoff-long', providerName);
+      return;
+    }
     await this.createProvider(username, {
       name: providerName,
       providerKind: 'docker',
@@ -410,11 +435,26 @@ Given(
 
 Given(
   '{string} has an ended execution whose exclusive resources have not yet been released on her registered compute provider {string}',
+  { timeout: 75_000 },
   async function (
     this: AcceptanceWorld,
     username: string,
     providerName: string,
   ) {
+    if (providerName.includes('gitlab')) {
+      await registerGitLabProvider(this, username, providerName, {
+        viaRelay: true,
+      });
+      this.selectedProviderName = providerName;
+      await endWithReleasePending(
+        this,
+        username,
+        buildFixtureForProvider(this, 'at-oneoff-offline', providerName, {
+          withConnections: false,
+        }),
+      );
+      return;
+    }
     const credPayload = readPocDockerTlsCredential();
     const credId = await this.createCredential(username, {
       name: `${providerName}-tls`,
@@ -490,17 +530,18 @@ Then(
   '{string} remains registered',
   async function (this: AcceptanceWorld, resourceName: string) {
     this.reconnectDockerLinks();
+    const actual = this.actualName(resourceName);
     if (this.credentialsByUserAndName.has(`alice:${resourceName}`)) {
       const res = await this.requestAs('alice', 'GET', '/me/credentials');
       assert.equal(res.status, 200);
       const names = (res.json as Array<{ name: string }>).map((c) => c.name);
-      assert.ok(names.includes(resourceName));
+      assert.ok(names.includes(actual));
       return;
     }
     const res = await this.requestAs('alice', 'GET', '/me/compute-providers');
     assert.equal(res.status, 200);
     const names = (res.json as Array<{ name: string }>).map((p) => p.name);
-    assert.ok(names.includes(resourceName));
+    assert.ok(names.includes(actual));
   },
 );
 
@@ -512,6 +553,12 @@ Given(
     providerName: string,
   ) {
     await this.ensureUser('alice');
+    if (this.onGitLab) {
+      await registerGitLabProvider(this, 'alice', providerName, {
+        credentialName: credName,
+      });
+      return;
+    }
     const credPayload = readPocDockerTlsCredential();
     const credId = await this.createCredential('alice', {
       name: credName,
@@ -533,8 +580,26 @@ Given(
 
 Given(
   '{string} is referenced by an active execution',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, credName: string) {
     await this.ensureUser('alice');
+    if (this.onGitLab) {
+      await createServiceCredential(this, credName);
+      const cfg = buildFixtureForProvider(
+        this,
+        'at-oneoff-long',
+        this.selectedProviderName,
+        { withConnections: false },
+      );
+      cfg.push({
+        schema: 'dtaas/dt/external-service/v1alpha1',
+        name: 'ce-bound',
+        endpoint: `${this.getStubBaseUrl()}/ce/at`,
+        credentialRef: { scope: 'user', name: this.actualName(credName) },
+      });
+      await startRunning(this, 'alice', cfg);
+      return;
+    }
     await this.createCredential('alice', {
       name: credName,
       domain: 'asset_store',
@@ -558,7 +623,7 @@ Given(
       source: {
         type: 'git',
         uri: 'https://test-stubs:8443/git/at-public.git',
-        credentialRef: { scope: 'user', name: credName },
+        credentialRef: { scope: 'user', name: this.actualName(credName) },
       },
     });
     const execId = await submitExecutionConfig(this, 'alice', cfg);
@@ -568,8 +633,22 @@ Given(
 
 Given(
   '{string} is referenced by an ended execution whose exclusive resources are unreleased',
+  { timeout: 75_000 },
   async function (this: AcceptanceWorld, credName: string) {
     await this.ensureUser('alice');
+    if (this.onGitLab) {
+      await createServiceCredential(this, credName);
+      await endWithReleasePending(
+        this,
+        'alice',
+        buildFixtureForProvider(this, 'at-oneoff', this.selectedProviderName, {
+          ceCredName: credName,
+          dataCredName: undefined,
+          cptCredName: undefined,
+        }),
+      );
+      return;
+    }
     await this.createCredential('alice', {
       name: credName,
       domain: 'asset_store',
@@ -591,7 +670,7 @@ Given(
       source: {
         type: 'git',
         uri: 'https://test-stubs:8443/git/at-public.git',
-        credentialRef: { scope: 'user', name: credName },
+        credentialRef: { scope: 'user', name: this.actualName(credName) },
       },
     });
     const execId = await submitExecutionConfig(this, 'alice', cfg);
@@ -639,8 +718,59 @@ Then(
       details.releaseState === 'released' ||
         details.releaseState === 'not_needed',
     );
-    if (this.selectedProviderName !== 'gitlab-ci') {
-      await assertNoExecutionResourcesLeft(this.lastExecutionId);
-    }
+    await assertNoProviderResourcesLeft(this, details);
   },
 );
+
+async function startRunning(
+  world: AcceptanceWorld,
+  username: string,
+  dt: string | DtConfigPayload,
+  providerName?: string,
+): Promise<void> {
+  const cfg =
+    typeof dt === 'string'
+      ? buildFixtureForProvider(world, dt, providerName, {
+          withConnections: false,
+        })
+      : dt;
+  const execId = await submitExecutionConfig(world, username, cfg);
+  await world.waitForExecution(
+    username,
+    execId,
+    (d) => d.status === 'running',
+    60_000,
+  );
+}
+
+// The relay refuses the pipeline search that GitLab release needs, so the
+// execution ends and its release stays pending until the relay allows it.
+async function endWithReleasePending(
+  world: AcceptanceWorld,
+  username: string,
+  cfg: DtConfigPayload,
+): Promise<void> {
+  world.blockGitLabPipelineSearch();
+  const execId = await submitExecutionConfig(world, username, cfg);
+  const details: ExecutionDetailsDto = await world.waitForExecution(
+    username,
+    execId,
+    (d) =>
+      ['completed', 'failed', 'terminated'].includes(d.status) &&
+      d.releaseState === 'pending',
+    60_000,
+  );
+  assert.equal(details.releaseState, 'pending');
+}
+
+async function createServiceCredential(
+  world: AcceptanceWorld,
+  credName: string,
+): Promise<void> {
+  await world.createCredential('alice', {
+    name: credName,
+    domain: 'external_service',
+    host: new URL(world.getStubBaseUrl()).host,
+    payload: { kind: 'token', token: 'alice-ce-token-v1' },
+  });
+}

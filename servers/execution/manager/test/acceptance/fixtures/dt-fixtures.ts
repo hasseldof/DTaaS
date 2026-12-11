@@ -14,6 +14,7 @@ export interface DtFixtureOptions {
   readonly gitCommit?: string;
   readonly gitSubpath?: string;
   readonly memoryMb?: number;
+  readonly resourceLimits?: boolean;
   readonly pidsLimit?: number;
   readonly gpuCount?: number;
   readonly saveTimeoutSec?: number;
@@ -38,6 +39,7 @@ function buildOneOffExecuteScript(extraExitCode = 0): string {
     '#!/bin/sh',
     'set -eu',
     'echo "AT_ONEOFF_START:execId=${DTAAS_EXECUTION_ID:-none}"',
+    'echo "AT_ONEOFF_ENV:uid=$(id -u):pids=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo na):os=$(uname -s):arch=$(uname -m):alpine=$(cat /etc/alpine-release 2>/dev/null || echo na)"',
     'if [ -n "${DTAAS_RUNTIME_CONFIG:-}" ] && [ -f "$DTAAS_RUNTIME_CONFIG" ]; then',
     "  awk '{",
     '    s=$0',
@@ -58,9 +60,9 @@ function buildOneOffExecuteScript(extraExitCode = 0): string {
     '  }\' "$DTAAS_RUNTIME_CONFIG" | while IFS="$(printf \'\\t\')" read -r ep tok; do',
     '    [ -n "$ep" ] || continue',
     '    if [ -n "$tok" ]; then',
-    '      timeout 5 wget -q -O /dev/null --header="Authorization: Bearer $tok" "${ep}?executionId=${DTAAS_EXECUTION_ID:-}" || echo "WARN_HTTP:$ep"',
+    '      timeout 5 wget -q -O /dev/null --header="Authorization: Bearer $tok" "${ep}?executionId=${DTAAS_EXECUTION_ID:-}"',
     '    else',
-    '      timeout 5 wget -q -O /dev/null "${ep}?executionId=${DTAAS_EXECUTION_ID:-}" || echo "WARN_HTTP:$ep"',
+    '      timeout 5 wget -q -O /dev/null "${ep}?executionId=${DTAAS_EXECUTION_ID:-}"',
     '    fi',
     '  done',
     'fi',
@@ -192,10 +194,16 @@ export function buildDtConfig(
         },
         dtAssetPart,
         buildInfrastructurePart(prov, {
-          resources: {
-            pidsLimit: opts.pidsLimit ?? 64,
-            ...(opts.gpuCount !== undefined ? { gpuCount: opts.gpuCount } : {}),
-          },
+          ...(opts.resourceLimits === false
+            ? {}
+            : {
+                resources: {
+                  pidsLimit: opts.pidsLimit ?? 64,
+                  ...(opts.gpuCount !== undefined
+                    ? { gpuCount: opts.gpuCount }
+                    : {}),
+                },
+              }),
           timeouts: {
             stagingSec: 30,
             maxRuntimeSec: opts.maxRuntimeSec ?? 60,
@@ -238,11 +246,16 @@ export function buildDtConfig(
       ];
     }
 
-    case 'at-oneoff-slow': {
+    case 'at-oneoff-slow':
+    case 'at-oneoff-long': {
+      // GitLab receives a running job's output about once a minute, and a
+      // cancel took up to 100 s to end the job. at-oneoff-long runs long
+      // enough that a cancel or a later output batch still finds it running.
+      const durationSec = name === 'at-oneoff-long' ? 180 : 60;
       return [
         {
           schema: 'dtaas/dt/manifest/v1alpha1',
-          id: 'at-oneoff-slow',
+          id: name,
           version: '1.0.0',
           mode: 'one_off',
           lifecycle: { execute: ['/dt/lifecycle/execute'] },
@@ -261,7 +274,7 @@ export function buildDtConfig(
                 'trap \'echo "AT_SLOW_SIGTERM"; exit 0\' TERM INT',
                 'echo "AT_SLOW_STARTED"',
                 'i=0',
-                'while [ "$i" -lt 60 ]; do',
+                `while [ "$i" -lt ${durationSec} ]; do`,
                 '  i=$((i + 1))',
                 '  echo "AT_SLOW_TICK_$i"',
                 '  sleep 1 &',
@@ -275,7 +288,7 @@ export function buildDtConfig(
         buildInfrastructurePart(prov, {
           timeouts: {
             stagingSec: 30,
-            maxRuntimeSec: opts.maxRuntimeSec ?? 120,
+            maxRuntimeSec: opts.maxRuntimeSec ?? durationSec + 60,
           },
         }),
       ];
@@ -419,7 +432,7 @@ export function buildDtConfig(
           targetPath: '/dt',
           source: {
             type: 'git',
-            uri: 'https://test-stubs:8443/git/at-public.git',
+            uri: 'https://test-stubs:8443/git/at-private.git',
             ...(opts.gitCredName
               ? { credentialRef: { scope: 'user', name: opts.gitCredName } }
               : {}),
@@ -445,6 +458,8 @@ export function buildDtConfig(
                 'df -T /run/dt-runtime | grep -qi tmpfs',
                 'cfg="$(cat /run/dt-runtime/runtime-config.json)"',
                 'echo "PROBE_CREDS_CFG=$cfg"',
+                'echo "PROBE_CREDS_ENV=$env_dump"',
+                'for f in /run/dt-runtime/*; do [ -f "$f" ] && echo "PROBE_RUNTIME_FILE:$f=$(cat "$f")"; done',
                 'echo "PROBE_CREDS_OK"',
               ].join('\n'),
             },

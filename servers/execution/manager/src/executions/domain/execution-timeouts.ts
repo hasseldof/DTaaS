@@ -24,8 +24,10 @@ export function resolveActionTimeoutSec(
     case 'stop':
       return execution.computeProviderKind === 'docker'
         ? settings.dockerDefaultStopTimeoutSec + settings.observeTimeoutSec
-        : settings.observeTimeoutSec;
+        : settings.observeTimeoutSec + 30;
     case 'release':
-      return settings.observeTimeoutSec + 15;
+      return execution.computeProviderKind === 'gitlab'
+        ? settings.observeTimeoutSec + 30
+        : settings.observeTimeoutSec + 15;
   }
 }

@@ -183,6 +183,22 @@ services:
       timeout: 3s
       retries: 15
 
+  gitlab-acceptance-relay:
+    image: node:24-alpine
+    profiles: [gitlab-acceptance]
+    command: ["node", "/app/acceptance-relay.mjs"]
+    environment:
+      ACCEPTANCE_GITLAB_URL: ${ACCEPTANCE_GITLAB_URL:-}
+    volumes:
+      - ./gitlab/acceptance-relay.mjs:/app/acceptance-relay.mjs:ro
+    networks:
+      - dtaas-edge
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+
   execution-manager:
     build:
       context: ../../../..
@@ -208,6 +224,8 @@ services:
       NODE_ENV: production
       GIT_SSL_CAINFO: /certs/ca-bundle.crt
       NODE_EXTRA_CA_CERTS: /certs/ca.crt
+      EXECUTION_MANAGER_EXECUTIONS_START_DEADLINE_SEC: ${EXECUTION_MANAGER_EXECUTIONS_START_DEADLINE_SEC:-15}
+      EXECUTION_MANAGER_ASSETS_GIT_TIMEOUT_MS: ${EXECUTION_MANAGER_ASSETS_GIT_TIMEOUT_MS:-30000}
     volumes:
       - ./config/execution-manager.poc.yaml:/etc/dtaas/execution-manager.poc.yaml:ro
       - ./config/platform-credentials.poc.yaml:/etc/dtaas/platform-credentials.poc.yaml:ro

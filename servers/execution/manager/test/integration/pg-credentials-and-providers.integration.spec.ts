@@ -17,14 +17,11 @@ import {
   getLiveOpenBaoAuth,
   LIVE_OPENBAO_URL,
   LIVE_PG_BASE_URL,
-  RUN_LIVE,
 } from './support/live-env.js';
-
-const describeLive = RUN_LIVE ? describe : describe.skip;
 
 jest.setTimeout(30_000);
 
-describeLive('PostgreSQL & OpenBao live integration', () => {
+describe('PostgreSQL & OpenBao live integration', () => {
   const credDb = 'int_execms_credentials';
   const provDb = 'int_execms_providers';
   let credPool: Pool;

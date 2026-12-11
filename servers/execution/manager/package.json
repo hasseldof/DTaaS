@@ -20,6 +20,8 @@
     "syntax:check": "npx eslint .",
     "test": "npx cross-env NODE_OPTIONS=--experimental-vm-modules NODE_NO_WARNINGS=1 jest --coverage=true",
     "test:acceptance": "npm run build && npx cucumber-js",
+    "test:acceptance:local": "npm run build && npx cucumber-js --tags \"not @gitlab\"",
+    "test:acceptance:gitlab": "npm run build && node test/acceptance/run-gitlab.mjs",
     "test:e2e": "npx cross-env NODE_OPTIONS=--experimental-vm-modules NODE_NO_WARNINGS=1 jest --coverage=false --verbose=true test/e2e",
     "test:integration": "npx cross-env NODE_OPTIONS=--experimental-vm-modules NODE_NO_WARNINGS=1 jest --runInBand --coverage=false --verbose=true --testPathIgnorePatterns=/node_modules/ --testRegex=\\.integration\\.spec\\.ts$",
     "test:nocov": "npx cross-env NODE_OPTIONS=--experimental-vm-modules NODE_NO_WARNINGS=1 jest --coverage=false",

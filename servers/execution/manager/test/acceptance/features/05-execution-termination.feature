@@ -50,14 +50,23 @@ Feature: Termination
 
   @FR24
   Scenario Outline: Reject termination of a terminating or ended execution
-    Given "alice" has an execution with status "<status>"
+    Given a compatible compute provider "<provider>" is registered and reachable
+    And "alice" has an execution with status "<status>"
     When "alice" requests termination
     Then the request is rejected with a reason stating the execution cannot be terminated
 
     @docker
     Examples:
-      | status      |
-      | terminating |
-      | completed   |
-      | terminated  |
-      | failed      |
+      | provider        | status      |
+      | platform-docker | terminating |
+      | platform-docker | completed   |
+      | platform-docker | terminated  |
+      | platform-docker | failed      |
+
+    @gitlab
+    Examples:
+      | provider        | status      |
+      | gitlab-ci-relay | terminating |
+      | gitlab-ci-relay | completed   |
+      | gitlab-ci-relay | terminated  |
+      | gitlab-ci-relay | failed      |

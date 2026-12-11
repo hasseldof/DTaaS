@@ -1,0 +1,53 @@
+---
+schema: dtaas/dt/manifest/v1alpha1
+id: continuous-lifecycle-demo
+version: "1.0.0"
+mode: continuous
+workingDir: /dt
+lifecycle:
+  execute: ["/dt/lifecycle/execute"]
+  save: ["/dt/lifecycle/save"]
+  terminate: ["/dt/lifecycle/terminate"]
+parameters:
+  tickSec: 2
+---
+schema: dtaas/dt/asset/v1alpha1
+name: dt-scripts
+mode: stage
+targetPath: /dt
+source:
+  type: inline
+  files:
+    lifecycle/execute: |
+      #!/bin/sh
+      set -eu
+      trap 'echo "Caught SIGTERM, exiting cleanly"; exit 0' TERM INT
+      i=0
+      echo "Continuous DT started (exec=${DTAAS_EXECUTION_ID:-none})"
+      while true; do
+        i=$((i + 1))
+        echo "tick=$i"
+        sleep 2
+      done
+    lifecycle/save: |
+      #!/bin/sh
+      set -eu
+      echo "SAVE_SNAPSHOT at $(date -u +%FT%TZ) for exec=${DTAAS_EXECUTION_ID:-none}"
+    lifecycle/terminate: |
+      #!/bin/sh
+      set -eu
+      echo "TERMINATE_HOOK flushing state for exec=${DTAAS_EXECUTION_ID:-none}"
+---
+schema: dtaas/dt/infrastructure/v1alpha1
+provider:
+  scope: platform
+  name: platform-docker
+image: alpine:3.21
+os: linux
+arch: amd64
+resources:
+  memoryMb: 64
+  pidsLimit: 64
+timeouts:
+  saveSec: 10
+  terminateSec: 10
